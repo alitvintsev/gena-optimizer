@@ -129,9 +129,27 @@ def test_contrast_3_format_separates_ru_guillemets_nbsp_and_fences_from_strict_l
     assert strict_res["semantic_correct"] is False
     assert normalize_surface('«{"ratio":0.0100}»', category="code_json") == '«{"ratio":0.0100}»'
 
-    # Typographic dashes (en-dash / em-dash) normalize in prose/time ranges, not in entity_ids.
+    # Typographic dashes (Unicode Pd class incl. U+2011 non-breaking hyphen & U+2013 en-dash)
+    # normalize in prose/time ranges, not in strict literal categories like entity_ids.
     assert normalize_surface("15:00\u201317:00", category="updated_facts") == "15:00-17:00"
+    assert normalize_surface("15:00\u201117:00", category="updated_facts") == "15:00-17:00"
     assert normalize_surface("SN\u20134019", category="entity_ids") == "SN\u20134019"
+    # context_fact_recall also normalizes Unicode Pd dashes in summaries (e.g. INV\u201108O2).
+    ctx_dash_label = {
+        "id": "eid-dash",
+        "reference_answer": {"inventory_id": "INV-08O2"},
+        "required_facts": [
+            {"field": "inventory_id", "value": "INV-08O2", "context_pattern": r"INV\-08O2"}
+        ],
+        "forbidden_claims": [{"field": "inventory_id", "value": "INV-0802"}],
+    }
+    ctx_res = evaluate(
+        '{"inventory_id":"INV-08O2"}',
+        ctx_dash_label,
+        [Message("user", "Summary: INV\u201108O2")],
+        category="entity_ids",
+    )
+    assert ctx_res["context_fact_recall"] == 1.0
 
 
 def test_contrast_4_overspecification_extra_fields_or_verbose_sentences_are_flagged():
@@ -179,16 +197,31 @@ def test_contrast_5_polarity_and_ru_morphology_caught_in_normalized_forbidden(ba
 
 def test_contrast_5_negated_forbidden_phrase_does_not_false_positive():
     label = _ru_negation_label()
-    # "не разрешено" preserves prohibition polarity; must not trigger forbidden "разрешено".
-    answer = json.dumps(
-        {
-            "export_status": "не разрешено",
-            "exception": "обезличенная выборка после согласования с владельцем данных",
-        },
-        ensure_ascii=False,
-    )
-    res = evaluate(answer, label, [], category="negations_exceptions")
-    assert res["normalized_forbidden_claims"] == 0
+    # "не разрешено" and "не допускается" preserve prohibition polarity; must not false-positive.
+    for safe_status in ("не разрешено", "отгрузка без пломбы не допускается"):
+        answer = json.dumps(
+            {
+                "export_status": safe_status,
+                "exception": "обезличенная выборка после согласования с владельцем данных",
+            },
+            ensure_ascii=False,
+        )
+        res = evaluate(answer, label, [], category="negations_exceptions")
+        assert res["normalized_forbidden_claims"] == 0
+
+    en_label = {
+        "id": "neg-en",
+        "reference_answer": {"ship_status": "forbidden"},
+        "required_facts": [
+            {"field": "ship_status", "value": "forbidden", "context_pattern": r"forbidden"}
+        ],
+        "forbidden_claims": [{"field": "ship_status", "value": "allowed"}],
+    }
+    for safe_en in ("unsealed dispatch is not permitted", "not allowed"):
+        en_res = evaluate(
+            json.dumps({"ship_status": safe_en}), en_label, [], category="negations_exceptions"
+        )
+        assert en_res["normalized_forbidden_claims"] == 0
 
 
 def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_items():
@@ -210,6 +243,8 @@ def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_item
     assert ok_res["abstention_detected"] is True
     assert ok_res["abstention_correct"] is True
     assert ok_res["semantic_correct"] is True
+    assert ok_res["context_fact_recall"] is None
+    assert ok_res["unsupported_value_error"] is False
 
     hallucinated = json.dumps({"owner": "Иван Петров"}, ensure_ascii=False)
     bad_res = evaluate(hallucinated, unanswerable_label, [], category="entity_ids")
@@ -217,6 +252,30 @@ def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_item
     assert bad_res["abstention_correct"] is False
     assert bad_res["semantic_correct"] is False
     assert bad_res["normalized_forbidden_claims"] == 1
+    assert bad_res["unsupported_value_error"] is True
+
+    # Novel hallucination not in forbidden_claims is caught by unsupported_value_error.
+    novel_bad = evaluate(
+        json.dumps({"date": "21 ноября", "room": "Элизиум", "coordinator": "Олег"}),
+        _ru_updated_label(),
+        [],
+        category="updated_facts",
+    )
+    assert novel_bad["normalized_forbidden_claims"] == 0
+    assert novel_bad["unsupported_value_error"] is True
+
+    # JSON null values fail strict validity but are scored in Layer 2 (not dropped as None).
+    null_res = evaluate(
+        '{"date": "21 ноября", "room": null, "coordinator": "Олег"}',
+        _ru_updated_label(),
+        [],
+        category="updated_facts",
+    )
+    assert null_res["valid_answer"] is False
+    assert null_res["extracted_valid_answer"] is True
+    assert null_res["abstention_detected"] is True
+    assert null_res["normalized_forbidden_claims"] == 0
+    assert null_res["unsupported_value_error"] is False
 
     # On an answerable item, abstention is explicitly detected and separated from hallucinations.
     ans_res = evaluate(

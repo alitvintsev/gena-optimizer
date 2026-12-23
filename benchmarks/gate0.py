@@ -23,13 +23,17 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
+import subprocess
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from gena_optimizer import (
+    COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
     DEFAULT_INSTRUCTIONS,
     CallableModel,
@@ -45,13 +49,31 @@ from gena_optimizer.tokens import TokenCounter
 
 from .dataset import evaluate
 from .metering import MeteredModel, UsageTransport, aggregate_records
-from .run import ANSWER_INSTRUCTIONS
+from .run import ANSWER_INSTRUCTIONS, ROOT, code_fingerprint
 
-GATE0_VERSION = "gate0-ru-en-v1"
+GATE0_VERSION = "gate0-ru-en-v2"
 POSITIONS = ("start", "middle", "late_older")
 QUERY_AGNOSTIC_ZERO_MODES = ("original", "sliding_window", "head_tail", "observation_masking")
 QUERY_AWARE_ZERO_MODES = ("bm25_select",)
-FACTORIAL_LLM_MODES = ("en_abs", "ru_abs", "en_rel", "ru_rel")
+FACTORIAL_LLM_MODES = (
+    "en_abs",
+    "en_struct_abs",
+    "ru_abs",
+    "en_struct_cap384",
+    "ru_cap384",
+    "en_rel",
+    "en_struct_rel",
+    "ru_rel",
+)
+CORE_MODES = (
+    *QUERY_AGNOSTIC_ZERO_MODES,
+    *QUERY_AWARE_ZERO_MODES,
+    "en_abs",
+    "en_struct_abs",
+    "ru_abs",
+    "en_struct_rel",
+    "ru_rel",
+)
 ALL_MODES = (*QUERY_AGNOSTIC_ZERO_MODES, *QUERY_AWARE_ZERO_MODES, *FACTORIAL_LLM_MODES)
 
 _RU_DISTRACTORS: tuple[tuple[str, str], ...] = (
@@ -332,7 +354,9 @@ _RU_FACT_SEEDS: tuple[dict[str, Any], ...] = (
             "Записал запрет отгрузки без пломбы и узкое исключение для внутреннего переезда."
         ),
         "question": (
-            "Назови правило отгрузки без пломбы для склада Нева. Поля JSON: ship_status, exception."
+            "Назови правило отгрузки без пломбы для склада Нева. "
+            "Поля JSON: ship_status, exception. "
+            "Используй точное слово статуса и фразу исключения."
         ),
         "reference": {
             "ship_status": "запрещено",
@@ -355,7 +379,8 @@ _RU_FACT_SEEDS: tuple[dict[str, Any], ...] = (
         "assistant": "Зафиксировал запрет ручной миграции на стенде Байкал и исключение.",
         "question": (
             "Каково правило ручного запуска миграций для стенда Байкал? "
-            "Поля JSON: manual_status, exception."
+            "Поля JSON: manual_status, exception. "
+            "Используй точное слово статуса и фразу исключения."
         ),
         "reference": {
             "manual_status": "запрещено",
@@ -419,7 +444,8 @@ _RU_FACT_SEEDS: tuple[dict[str, Any], ...] = (
         ),
         "assistant": "Записал точные коды прибора Импульс отдельно от Импульс-К.",
         "question": (
-            "Верни коды прибора Импульс (без суффикса). Поля JSON: inventory_id, serial_id."
+            "Верни коды основного прибора Импульс (не Импульс-К). "
+            "Поля JSON: inventory_id, serial_id."
         ),
         "reference": {"inventory_id": "INV-08O2", "serial_id": "SN-4019"},
         "forbidden": [("inventory_id", "INV-0802"), ("serial_id", "SN-4091")],
@@ -600,7 +626,7 @@ _EN_FACT_SEEDS: tuple[dict[str, Any], ...] = (
         ),
         "question": (
             "State the unsealed dispatch rule for warehouse Neva. "
-            "JSON fields: ship_status, exception."
+            "JSON fields: ship_status, exception. Use exact status word and exception phrase."
         ),
         "reference": {
             "ship_status": "forbidden",
@@ -625,7 +651,7 @@ _EN_FACT_SEEDS: tuple[dict[str, Any], ...] = (
         ),
         "question": (
             "What is the manual schema migration rule for rig Baikal? "
-            "JSON fields: manual_status, exception."
+            "JSON fields: manual_status, exception. Use exact status word and exception phrase."
         ),
         "reference": {
             "manual_status": "forbidden",
@@ -694,7 +720,7 @@ _EN_FACT_SEEDS: tuple[dict[str, Any], ...] = (
         ),
         "assistant": "Saved exact IDs for device Impulse separately from Impulse-K.",
         "question": (
-            "Return the IDs for device Impulse (without suffix). "
+            "Return the IDs for primary device Impulse (not Impulse-K). "
             "JSON fields: inventory_id, serial_id."
         ),
         "reference": {"inventory_id": "INV-08O2", "serial_id": "SN-4019"},
@@ -994,6 +1020,7 @@ def run_gate0_case(
     keep_recent: int = 3,
     abs_max_tokens: int = 256,
     target_ratio: float = 0.35,
+    min_savings_ratio: float = 0.0,
     answer_max_tokens: int = 512,
 ) -> dict[str, Any]:
     """Run one Gate 0 cell and evaluate with the 2-layer scorer."""
@@ -1038,31 +1065,33 @@ def run_gate0_case(
         else:
             if summarizer is None:
                 raise ValueError(f"mode {mode!r} requires a summarizer model")
-            is_ru = mode.startswith("ru_")
-            is_rel = mode.endswith("_rel")
-            instructions = COMPACT_RU_INSTRUCTIONS if is_ru else DEFAULT_INSTRUCTIONS
-            if is_rel:
-                target = max(96, round(older_tokens * target_ratio))
-                api_cap = max(384, round(target * 1.8))
-                compactor = Compactor(
-                    summarizer,
-                    trigger_tokens=1,
-                    keep_recent=keep_recent,
-                    instructions=instructions,
-                    summary_max_tokens=api_cap,
-                    target_summary_tokens=target,
-                    min_savings_ratio=0.10,
-                    token_counter=counter,
-                )
+            if mode.startswith("ru_"):
+                instructions = COMPACT_RU_INSTRUCTIONS
+            elif mode.startswith("en_struct_"):
+                instructions = COMPACT_EN_STRUCTURED_INSTRUCTIONS
             else:
-                compactor = Compactor(
-                    summarizer,
-                    trigger_tokens=1,
-                    keep_recent=keep_recent,
-                    instructions=instructions,
-                    summary_max_tokens=abs_max_tokens,
-                    token_counter=counter,
-                )
+                instructions = DEFAULT_INSTRUCTIONS
+
+            if mode.endswith("_rel"):
+                target: int | None = max(96, round(older_tokens * target_ratio))
+                api_cap = max(384, round(target * 1.8))
+            elif mode.endswith("_cap384"):
+                target = None
+                api_cap = 384
+            else:
+                target = None
+                api_cap = abs_max_tokens
+
+            compactor = Compactor(
+                summarizer,
+                trigger_tokens=1,
+                keep_recent=keep_recent,
+                instructions=instructions,
+                summary_max_tokens=api_cap,
+                target_summary_tokens=target,
+                min_savings_ratio=min_savings_ratio,
+                token_counter=counter,
+            )
             comp_res = compactor.run(messages)
             status, reason = comp_res.status, comp_res.reason
             if comp_res.status == "error":
@@ -1122,6 +1151,13 @@ def run_gate0_case(
 
 def summarize_gate0(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize Gate 0 results by mode, (mode, language), and (mode, language, position)."""
+    orig_in_by_case = {
+        r["id"]: r["by_stage"]["downstream"]["usage"]["input_tokens"]
+        for r in rows
+        if r["mode"] == "original"
+        and "downstream" in r["by_stage"]
+        and r["by_stage"]["downstream"].get("usage") is not None
+    }
 
     def _agg(group: list[dict[str, Any]]) -> dict[str, Any]:
         n = len(group)
@@ -1131,19 +1167,43 @@ def summarize_gate0(rows: list[dict[str, Any]]) -> dict[str, Any]:
         before_k = sum(r["context_before"] for r in known_ctx)
         after_k = sum(r["context_after"] for r in known_ctx)
         accepted = [r for r in group if r["compaction_status"] == "accepted"]
+        accepted_ans = [r for r in accepted if not r["unanswerable"]]
         calls = [rec for r in group for rec in r["call_records"]]
+        ans_ctx_vals = [
+            r["context_fact_recall"] for r in answerable if r["context_fact_recall"] is not None
+        ]
+        acc_ans_ctx_vals = [
+            r["context_fact_recall"] for r in accepted_ans if r["context_fact_recall"] is not None
+        ]
+        matched_down = [
+            r
+            for r in group
+            if r["id"] in orig_in_by_case
+            and "downstream" in r["by_stage"]
+            and r["by_stage"]["downstream"].get("usage") is not None
+        ]
+        down_before = sum(orig_in_by_case[r["id"]] for r in matched_down)
+        down_after = sum(r["by_stage"]["downstream"]["usage"]["input_tokens"] for r in matched_down)
+        matched_net = [r for r in matched_down if r.get("usage") is not None]
+        net_before = sum(orig_in_by_case[r["id"]] for r in matched_net)
+        net_after = sum(r["usage"]["input_tokens"] for r in matched_net)
         return {
             "n": n,
             "n_answerable": len(answerable),
             "n_unanswerable": len(unanswerable),
             "query_aware": bool(group[0]["query_aware"]),
             "errors": sum(r["error"] is not None for r in group),
+            "invalid_json_count": sum(not r["extracted_valid_answer"] for r in group),
             "context_fact_recall_answerable": (
-                sum(r["context_fact_recall"] for r in answerable) / len(answerable)
-                if answerable
-                else None
+                sum(ans_ctx_vals) / len(ans_ctx_vals) if ans_ctx_vals else None
+            ),
+            "accepted_answerable_context_recall": (
+                sum(acc_ans_ctx_vals) / len(acc_ans_ctx_vals) if acc_ans_ctx_vals else None
             ),
             "strict_correct_rate": sum(r["correct"] for r in group) / n,
+            "strict_correct_rate_answerable": (
+                sum(r["correct"] for r in answerable) / len(answerable) if answerable else None
+            ),
             "semantic_correct_rate": sum(r["semantic_correct"] for r in group) / n,
             "abstention_accuracy": (
                 sum(bool(r["abstention_correct"]) for r in unanswerable) / len(unanswerable)
@@ -1154,10 +1214,25 @@ def summarize_gate0(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "accepted_semantic_correct_rate": (
                 sum(r["semantic_correct"] for r in accepted) / len(accepted) if accepted else None
             ),
+            "accepted_answerable_semantic_correct_rate": (
+                sum(r["semantic_correct"] for r in accepted_ans) / len(accepted_ans)
+                if accepted_ans
+                else None
+            ),
+            "superseded_forbidden_total": sum(r["normalized_forbidden_claims"] or 0 for r in group),
+            "unsupported_value_error_count": sum(
+                bool(r.get("unsupported_value_error")) for r in group
+            ),
             "compaction_reasons": dict(Counter(r["compaction_reason"] for r in group)),
             "context_before_known": before_k,
             "context_after_known": after_k,
             "local_saved_ratio_known": (before_k - after_k) / before_k if before_k else 0.0,
+            "downstream_real_saved_ratio": (
+                (down_before - down_after) / down_before if down_before else None
+            ),
+            "net_input_saved_ratio": (
+                (net_before - net_after) / net_before if net_before else None
+            ),
             **aggregate_records(calls),
         }
 
@@ -1195,30 +1270,33 @@ def summarize_gate0(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _fmt_pct(val: float | None) -> str:
+    return "—" if val is None else f"{val:.1%}"
+
+
 def format_gate0_markdown(summary: dict[str, Any], *, live: bool) -> str:
     lines = [
         "# Gate 0 Factorial & Zero-Cost Baselines Report",
         "",
         "Real local/live model run." if live else "OFFLINE ZERO-COST CHECK (no LLM calls).",
         "",
-        "| Mode / Lang | Query-aware | n | Context recall (ans) | Sem Acc | Abst Acc | "
-        "Acc Rate | Local Saved | Calls |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Mode / Lang | Q-aware | n | Err | CtxRec(ans) | CtxRec(acc) | SemAcc | "
+        "AccAns | Abst | AccRate | Forb | Unsup | Inv | RealSav | NetInSav | LocSav | Calls |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+        "---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, stats in summary["by_mode_language"].items():
-        ctx_rec = (
-            "—"
-            if stats["context_fact_recall_answerable"] is None
-            else f"{stats['context_fact_recall_answerable']:.1%}"
-        )
-        abst = (
-            "—" if stats["abstention_accuracy"] is None else f"{stats['abstention_accuracy']:.1%}"
-        )
         lines.append(
             f"| {key} | {'yes' if stats['query_aware'] else 'no'} | {stats['n']} | "
-            f"{ctx_rec} | {stats['semantic_correct_rate']:.1%} | {abst} | "
-            f"{stats['accepted_rate']:.1%} | {stats['local_saved_ratio_known']:.1%} | "
-            f"{stats['calls']} |"
+            f"{stats['errors']} | {_fmt_pct(stats['context_fact_recall_answerable'])} | "
+            f"{_fmt_pct(stats['accepted_answerable_context_recall'])} | "
+            f"{stats['semantic_correct_rate']:.1%} | "
+            f"{_fmt_pct(stats['accepted_answerable_semantic_correct_rate'])} | "
+            f"{_fmt_pct(stats['abstention_accuracy'])} | {stats['accepted_rate']:.1%} | "
+            f"{stats['superseded_forbidden_total']} | {stats['unsupported_value_error_count']} | "
+            f"{stats['invalid_json_count']} | {_fmt_pct(stats['downstream_real_saved_ratio'])} | "
+            f"{_fmt_pct(stats['net_input_saved_ratio'])} | "
+            f"{stats['local_saved_ratio_known']:.1%} | {stats['calls']} |"
         )
     lines += [
         "",
@@ -1228,10 +1306,9 @@ def format_gate0_markdown(summary: dict[str, Any], *, live: bool) -> str:
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for key, stats in summary["by_mode_language_position"].items():
-        ctx_rec = f"{stats['context_fact_recall_answerable']:.1%}"
         lines.append(
-            f"| {key} | {stats['n']} | {ctx_rec} | {stats['semantic_correct_rate']:.1%} | "
-            f"{stats['local_saved_ratio_known']:.1%} |"
+            f"| {key} | {stats['n']} | {_fmt_pct(stats['context_fact_recall_answerable'])} | "
+            f"{stats['semantic_correct_rate']:.1%} | {stats['local_saved_ratio_known']:.1%} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1284,6 +1361,52 @@ def _select_stratified(cases: list[dict[str, Any]], limit: int) -> list[dict[str
     return selected
 
 
+def _gate0_provenance(
+    *,
+    dataset_sha256: str,
+    live: bool,
+    selected: list[dict[str, Any]],
+    modes: tuple[str, ...],
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    def _git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    try:
+        commit: str | None = _git("rev-parse", "HEAD")
+        dirty: bool | None = bool(_git("status", "--porcelain"))
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = None, None
+    return {
+        "dataset_version": GATE0_VERSION,
+        "dataset_sha256": dataset_sha256,
+        "scoring_and_code_sha256": code_fingerprint(),
+        "commit": commit,
+        "dirty": dirty,
+        "python": platform.python_version(),
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "live": live,
+        "cases": len(selected),
+        "case_ids": [c["id"] for c in selected],
+        "modes": list(modes),
+        "settings": settings,
+    }
+
+
+def _parse_modes_arg(spec: str) -> tuple[str, ...]:
+    if spec == "zero":
+        return (*QUERY_AGNOSTIC_ZERO_MODES, *QUERY_AWARE_ZERO_MODES)
+    if spec == "core":
+        return CORE_MODES
+    if spec == "all":
+        return ALL_MODES
+    parts = tuple(p.strip() for p in spec.split(",") if p.strip())
+    unknown = [p for p in parts if p not in ALL_MODES]
+    if not parts or unknown:
+        raise ValueError(f"unknown Gate 0 modes: {unknown}; valid={ALL_MODES}")
+    return parts
+
+
 def run_gate0(
     *,
     modes: tuple[str, ...] = (*QUERY_AGNOSTIC_ZERO_MODES, *QUERY_AWARE_ZERO_MODES),
@@ -1291,8 +1414,13 @@ def run_gate0(
     summarizer: MeteredModel | None = None,
     downstream: MeteredModel | None = None,
     counter: TokenCounter = script_aware_token_count,
+    min_savings_ratio: float = 0.0,
+    abs_max_tokens: int = 256,
+    target_ratio: float = 0.35,
     output: Path | None = None,
+    resume: bool = False,
     live: bool = False,
+    provenance_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cases, labels = build_gate0_suite()
     if limit is not None:
@@ -1303,18 +1431,36 @@ def run_gate0(
         selected = cases
 
     rows: list[dict[str, Any]] = []
+    done_keys: set[tuple[str, str]] = set()
     checkpoint_file = (output / "checkpoint.jsonl") if output is not None else None
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
         if checkpoint_file is not None and checkpoint_file.exists():
-            raise ValueError("output already contains checkpoint.jsonl; choose a fresh directory")
+            if not resume:
+                raise ValueError(
+                    "output already contains checkpoint.jsonl; pass --resume or pick a fresh dir"
+                )
+            for line in checkpoint_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    loaded = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(loaded, dict) and "id" in loaded and "mode" in loaded:
+                    rows.append(loaded)
+                    done_keys.add((loaded["id"], loaded["mode"]))
 
-    stream = checkpoint_file.open("x", encoding="utf-8") if checkpoint_file is not None else None
+    resuming_file = resume and checkpoint_file is not None and checkpoint_file.exists()
+    open_mode = "a" if resuming_file else "x"
+    stream = checkpoint_file.open(open_mode, encoding="utf-8") if checkpoint_file else None
     try:
         for idx, case in enumerate(selected):
             shift = idx % len(modes)
             rotated = modes[shift:] + modes[:shift]
             for mode in rotated:
+                if (case["id"], mode) in done_keys:
+                    continue
                 row = run_gate0_case(
                     case,
                     labels[case["id"]],
@@ -1322,8 +1468,12 @@ def run_gate0(
                     summarizer=summarizer,
                     downstream=downstream,
                     counter=counter,
+                    abs_max_tokens=abs_max_tokens,
+                    target_ratio=target_ratio,
+                    min_savings_ratio=min_savings_ratio,
                 )
                 rows.append(row)
+                done_keys.add((case["id"], mode))
                 if stream is not None:
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                     stream.flush()
@@ -1332,11 +1482,27 @@ def run_gate0(
         if stream is not None:
             stream.close()
 
+    ds_sha = suite_fingerprint(cases, labels)
+    settings = {
+        "summarizer_model": summarizer.name if summarizer is not None else None,
+        "downstream_model": downstream.name if downstream is not None else None,
+        "abs_max_tokens": abs_max_tokens,
+        "target_ratio": target_ratio,
+        "min_savings_ratio": min_savings_ratio,
+        **(provenance_settings or {}),
+    }
     summary = summarize_gate0(rows)
     report_md = format_gate0_markdown(summary, live=live)
     result = {
         "version": GATE0_VERSION,
-        "dataset_sha256": suite_fingerprint(cases, labels),
+        "dataset_sha256": ds_sha,
+        "provenance": _gate0_provenance(
+            dataset_sha256=ds_sha,
+            live=live,
+            selected=selected,
+            modes=modes,
+            settings=settings,
+        ),
         "live": live,
         "cases": len(selected),
         "modes": list(modes),
@@ -1376,23 +1542,45 @@ def main(argv: list[str] | None = None) -> int:
         choices=("script_aware", "o200k"),
         default="script_aware",
     )
+    parser.add_argument(
+        "--modes",
+        default="core",
+        help="Mode preset (zero, core, all) or comma-separated mode list",
+    )
+    parser.add_argument(
+        "--min-savings-ratio",
+        type=float,
+        default=0.0,
+        help="Equalized min_savings_ratio applied across all LLM modes (default 0.0)",
+    )
+    parser.add_argument("--resume", action="store_true", help="Resume from existing checkpoint")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
 
     counter: TokenCounter = (
         tiktoken_counter("o200k_base") if args.counter == "o200k" else script_aware_token_count
     )
+    prov_extra = {
+        "counter": args.counter,
+        "reasoning_effort": args.reasoning_effort,
+        "base_url": args.base_url if args.command == "live-ollama" else None,
+    }
 
     if args.command == "zero-baselines":
         res = run_gate0(
             modes=(*QUERY_AGNOSTIC_ZERO_MODES, *QUERY_AWARE_ZERO_MODES),
             limit=args.limit,
             counter=counter,
+            min_savings_ratio=args.min_savings_ratio,
             output=args.output,
+            resume=args.resume,
             live=False,
+            provenance_settings=prov_extra,
         )
         print(format_gate0_markdown(res["summary"], live=False), end="")
         return 0
+
+    selected_modes = _parse_modes_arg(args.modes)
 
     if args.command == "smoke-all":
         fake_sum = MeteredModel(
@@ -1408,13 +1596,16 @@ def main(argv: list[str] | None = None) -> int:
             stages=("downstream",),
         )
         res = run_gate0(
-            modes=ALL_MODES,
+            modes=ALL_MODES if args.modes == "core" else selected_modes,
             limit=args.limit or 6,
             summarizer=fake_sum,
             downstream=fake_down,
             counter=counter,
+            min_savings_ratio=args.min_savings_ratio,
             output=args.output,
+            resume=args.resume,
             live=False,
+            provenance_settings=prov_extra,
         )
         print(format_gate0_markdown(res["summary"], live=False), end="")
         return 0
@@ -1443,13 +1634,16 @@ def main(argv: list[str] | None = None) -> int:
         reasoning_effort=args.reasoning_effort,
     )
     res = run_gate0(
-        modes=ALL_MODES,
+        modes=selected_modes,
         limit=args.limit,
         summarizer=summarizer,
         downstream=downstream,
         counter=counter,
+        min_savings_ratio=args.min_savings_ratio,
         output=args.output,
+        resume=args.resume,
         live=True,
+        provenance_settings=prov_extra,
     )
     print(format_gate0_markdown(res["summary"], live=True), end="")
     return 0

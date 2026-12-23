@@ -1,0 +1,18 @@
+# Verified Modelfile for yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M on Ollama.
+# Fixes Ollama's broken auto-converted GGUF template (which omitted `system` and
+# `assistant` roles and emitted literal `Response }}` tokens).
+# Usage:
+#   ollama pull hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M
+#   ollama create yandexgpt-5-lite-8b-fixed -f benchmarks/modelfiles/yandexgpt-5-lite-8b.Modelfile
+FROM hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M
+TEMPLATE """<s>{{- range .Messages }}{{- if eq .Role "system" }} Система: {{ .Content }}
+
+{{- else if eq .Role "user" }} Пользователь: {{ .Content }}
+
+{{- else if eq .Role "assistant" }} Ассистент: {{ .Content }}
+
+{{- end }}{{- end }} Ассистент:[SEP]"""
+PARAMETER stop "<s>"
+PARAMETER stop "</s>"
+PARAMETER stop "[SEP]"
+PARAMETER stop " Пользователь:"

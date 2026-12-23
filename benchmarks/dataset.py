@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -183,10 +184,17 @@ _RU_PREDICATE_STEMS: dict[str, str] = {
     "ожидает": r"ожида(?:ет|ют|ние)",
 }
 _POLARITY_NEGATED_EQUIV: dict[str, tuple[str, ...]] = {
-    "разрешено": (r"\bне\s+запрещ[её]н(?:о|а|ы)?\b", r"\bдопускается\b"),  # noqa: RUF001
-    "allowed": (r"\bnot\s+forbidden\b", r"\bpermitted\b"),
-    "permitted": (r"\bnot\s+prohibited\b", r"\ballowed\b"),
+    "разрешено": (r"\bне\s+запрещ[её]н(?:о|а|ы)?\b", r"(?<!\bне )\bдопускается\b"),  # noqa: RUF001
+    "allowed": (r"\bnot\s+forbidden\b", r"(?<!\bnot )\bpermitted\b"),
+    "permitted": (r"\bnot\s+prohibited\b", r"(?<!\bnot )\ballowed\b"),
 }
+
+
+def _normalize_dashes(text: str) -> str:
+    """Normalize all Unicode Dash_Punctuation (Pd) characters and minus sign to ASCII '-'."""
+    return "".join(
+        "-" if (ch == "\u2212" or unicodedata.category(ch) == "Pd") else ch for ch in text
+    )
 
 
 def _unique_object(pairs: list[tuple]) -> dict:
@@ -196,29 +204,37 @@ def _unique_object(pairs: list[tuple]) -> dict:
     return obj
 
 
-def _parse_json_string_dict(text: str) -> tuple[dict[str, str], bool]:
+def _parse_json_string_dict(text: str, *, allow_null: bool = False) -> tuple[dict[str, str], bool]:
     try:
         parsed = json.loads(text, object_pairs_hook=_unique_object)
-        valid = isinstance(parsed, dict) and all(
-            isinstance(value, str) for value in parsed.values()
-        )
+        if not isinstance(parsed, dict):
+            return {}, False
+        if allow_null:
+            if not all(isinstance(value, str) or value is None for value in parsed.values()):
+                return {}, False
+            return {k: ("" if v is None else v) for k, v in parsed.items()}, True
+        valid = all(isinstance(value, str) for value in parsed.values())
     except ValueError:
         return {}, False
     return (parsed if valid else {}), valid
 
 
 def extract_json_answer(answer: str) -> tuple[dict[str, str], bool, bool]:
-    """Parse strict JSON first, then fall back to a single fenced JSON block.
+    """Parse strict JSON first, then fall back to fenced JSON or JSON null values.
 
     Returns ``(parsed, strict_valid, extracted_valid)`` so format compliance and
-    semantic accuracy remain strictly separated.
+    semantic accuracy remain strictly separated. Layer 2 maps JSON ``null`` values
+    to empty strings so abstention and forbidden-claim scoring still execute.
     """
-    parsed, strict_valid = _parse_json_string_dict(answer)
+    parsed, strict_valid = _parse_json_string_dict(answer, allow_null=False)
     if strict_valid:
         return parsed, True, True
+    parsed_null, valid_null = _parse_json_string_dict(answer, allow_null=True)
+    if valid_null:
+        return parsed_null, False, True
     match = _FENCED_JSON_ANSWER.fullmatch(answer.strip())
     if match:
-        extracted, extracted_valid = _parse_json_string_dict(match.group(1))
+        extracted, extracted_valid = _parse_json_string_dict(match.group(1), allow_null=True)
         if extracted_valid:
             return extracted, False, True
     return {}, False, False
@@ -228,18 +244,13 @@ def normalize_surface(value: str, *, category: str | None = None) -> str:
     """Normalize language-symmetric surface quirks while keeping literals strict.
 
     Strips wrapping quotes (including Russian guillemets ``«...»``), normalizes
-    NBSP to ASCII space, and removes trailing sentence punctuation on non-URLs.
-    Categories ``code_json`` and ``entity_ids`` remain character-strict.
+    NBSP to ASCII space and Unicode Pd dashes to ``-``, and removes trailing
+    sentence punctuation on non-URLs. Categories ``code_json`` and ``entity_ids``
+    remain character-strict.
     """
     if category in _STRICT_LITERAL_CATEGORIES:
         return value.strip(" ")
-    cleaned = (
-        value.replace("\u00a0", " ")
-        .replace("\u202f", " ")
-        .replace("\u2013", "-")
-        .replace("\u2014", "-")
-        .replace("\u2212", "-")
-    )
+    cleaned = _normalize_dashes(value.replace("\u00a0", " ").replace("\u202f", " "))
     cleaned = " ".join(cleaned.split())
     changed = True
     while changed and len(cleaned) >= 2:
@@ -299,7 +310,8 @@ def evaluate(
     reference = label["reference_answer"]
     facts = label["required_facts"]
     unanswerable = bool(label.get("unanswerable", False))
-    text = "\n".join(message.content for message in context)
+    raw_text = "\n".join(message.content for message in context)
+    norm_text = _normalize_dashes(raw_text)
 
     strict_parsed = parsed if strict_valid else {}
     extra_fields = len(set(parsed) - set(reference)) if extracted_valid else 0
@@ -322,6 +334,15 @@ def evaluate(
             else 0.0
         )
         semantic_correct = bool(abstention_correct)
+        unsupported_value_error: bool | None = (
+            any(
+                fact["field"] in parsed and not is_abstention_value(parsed[fact["field"]])
+                for fact in facts
+            )
+            if extracted_valid
+            else None
+        )
+        context_fact_recall: float | None = None
     else:
         abstention_detected = extracted_valid and any(
             fact["field"] in parsed and is_abstention_value(parsed[fact["field"]]) for fact in facts
@@ -337,6 +358,24 @@ def evaluate(
         semantic_correct = (
             extracted_valid and set(parsed) == set(reference) and semantic_fact_recall == 1.0
         )
+        unsupported_value_error = (
+            any(
+                fact["field"] in parsed
+                and not is_abstention_value(parsed[fact["field"]])
+                and normalize_surface(parsed[fact["field"]], category=category)
+                != normalize_surface(fact["value"], category=category)
+                for fact in facts
+            )
+            if extracted_valid
+            else None
+        )
+        context_fact_recall = sum(
+            bool(
+                re.search(fact["context_pattern"], raw_text, re.IGNORECASE | re.DOTALL)
+                or re.search(fact["context_pattern"], norm_text, re.IGNORECASE | re.DOTALL)
+            )
+            for fact in facts
+        ) / len(facts)
 
     return {
         "valid_answer": strict_valid,
@@ -348,14 +387,11 @@ def evaluate(
         )
         / len(facts),
         "semantic_fact_recall": semantic_fact_recall,
-        "context_fact_recall": sum(
-            bool(re.search(fact["context_pattern"], text, re.IGNORECASE | re.DOTALL))
-            for fact in facts
-        )
-        / len(facts),
+        "context_fact_recall": context_fact_recall,
         "extra_fields": extra_fields,
         "abstention_detected": abstention_detected,
         "abstention_correct": abstention_correct,
+        "unsupported_value_error": unsupported_value_error,
         "forbidden_claims": sum(
             strict_parsed.get(claim["field"]) == claim["value"]
             for claim in label["forbidden_claims"]

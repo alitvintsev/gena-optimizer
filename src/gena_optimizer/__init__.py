@@ -2,6 +2,7 @@
 
 from gena_optimizer.base import Optimizer
 from gena_optimizer.compaction import (
+    COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
     DEFAULT_INSTRUCTIONS,
     CompactionResult,
@@ -44,6 +45,7 @@ from gena_optimizer.types import Message, MessageLike, as_messages
 __version__ = "0.1.0"
 
 __all__ = [
+    "COMPACT_EN_STRUCTURED_INSTRUCTIONS",
     "COMPACT_RU_INSTRUCTIONS",
     "DEFAULT_INSTRUCTIONS",
     "DEFAULT_TRANSFORMS",

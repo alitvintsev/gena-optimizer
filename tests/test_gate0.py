@@ -22,7 +22,13 @@ from benchmarks.gate0 import (
 )
 from benchmarks.metering import MeteredModel
 
-from gena_optimizer import COMPACT_RU_INSTRUCTIONS, DEFAULT_INSTRUCTIONS, CallableModel, Message
+from gena_optimizer import (
+    COMPACT_EN_STRUCTURED_INSTRUCTIONS,
+    COMPACT_RU_INSTRUCTIONS,
+    DEFAULT_INSTRUCTIONS,
+    CallableModel,
+    Message,
+)
 
 
 def test_gate0_suite_is_balanced_across_languages_positions_and_unique_distractors():
@@ -90,21 +96,31 @@ def test_gate0_2x2_factorial_routes_language_and_relative_target_budget():
         summarizer=summarizer,
         downstream=downstream,
     )
-    assert len(seen) == 8  # 2 cases x 4 factorial cells
-    en_calls = [item for item in seen if item[0] == DEFAULT_INSTRUCTIONS]
+    assert len(seen) == 16  # 2 cases x 8 de-confounded LLM modes
+    en_default_calls = [item for item in seen if item[0] == DEFAULT_INSTRUCTIONS]
+    en_struct_calls = [item for item in seen if item[0] == COMPACT_EN_STRUCTURED_INSTRUCTIONS]
     ru_calls = [item for item in seen if item[0] == COMPACT_RU_INSTRUCTIONS]
-    assert len(en_calls) == 4 and len(ru_calls) == 4
-    en_with_target = [item for item in en_calls if "Target length:" in item[1]]
-    ru_with_target = [item for item in ru_calls if "Целевой объём:" in item[1]]
-    with_target = [*en_with_target, *ru_with_target]
-    without_target = [item for item in seen if item not in with_target]
-    assert len(en_with_target) == 2 and len(ru_with_target) == 2
-    assert len(without_target) == 4
-    assert all(max_tok == 256 for _, _, max_tok in without_target)
-    assert all(max_tok >= 384 for _, _, max_tok in with_target)
+    assert len(en_default_calls) == 4  # en_abs, en_rel
+    assert len(en_struct_calls) == 6  # en_struct_abs, en_struct_cap384, en_struct_rel
+    assert len(ru_calls) == 6  # ru_abs, ru_cap384, ru_rel
+
+    en_struct_rel = [item for item in en_struct_calls if "Target length:" in item[1]]
+    ru_rel = [item for item in ru_calls if "Целевой объём:" in item[1]]
+    assert len(en_struct_rel) == 2 and len(ru_rel) == 2
+    assert all("Preserve the original language" in item[1] for item in en_struct_rel)
+    assert all("Сохраняй исходный язык диалога" in item[1] for item in ru_rel)
+
+    cap256_calls = [item for item in seen if item[2] == 256]
+    assert len(cap256_calls) == 6  # en_abs, en_struct_abs, ru_abs x 2 cases
+    cap384_no_target = [
+        item
+        for item in seen
+        if item[2] == 384 and "Target length:" not in item[1] and "Целевой объём:" not in item[1]
+    ]
+    assert len(cap384_no_target) == 4  # en_struct_cap384, ru_cap384 x 2 cases
 
 
-def test_select_stratified_balances_languages_positions_and_unanswerable(tmp_path):
+def test_select_stratified_provenance_and_resume(tmp_path):
     cases, _ = build_gate0_suite()
     subset = _select_stratified(cases, 10)
     assert len(subset) == 10
@@ -122,12 +138,31 @@ def test_select_stratified_balances_languages_positions_and_unanswerable(tmp_pat
         assert positions == {"start", "middle", "late_older"}
 
     assert main(["smoke-all", "--limit", "4", "--output", str(tmp_path)]) == 0
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert "provenance" in summary
+    assert len(summary["provenance"]["scoring_and_code_sha256"]) == 64
+    assert summary["provenance"]["settings"]["min_savings_ratio"] == 0.0
+
     rows = [
         json.loads(line)
         for line in (tmp_path / "results.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     llm_rows = [r for r in rows if r["mode"] in FACTORIAL_LLM_MODES]
     assert llm_rows and all(r["summary_text"] == "Offline synthetic summary." for r in llm_rows)
+
+    # Simulate partial checkpoint truncation and verify --resume completes without duplicates.
+    partial_dir = tmp_path / "partial"
+    partial_dir.mkdir()
+    (partial_dir / "checkpoint.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows[:10]) + "\n", encoding="utf-8"
+    )
+    assert main(["smoke-all", "--limit", "4", "--resume", "--output", str(partial_dir)]) == 0
+    resumed_rows = [
+        json.loads(line)
+        for line in (partial_dir / "results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(resumed_rows) == len(rows)
+    assert len({(r["id"], r["mode"]) for r in resumed_rows}) == len(rows)
 
 
 def test_zero_baselines_preserve_system_and_question():
