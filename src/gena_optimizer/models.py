@@ -21,7 +21,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from gena_optimizer.errors import ModelError
+from gena_optimizer.errors import ModelError, TruncatedResponseError
 from gena_optimizer.types import Message
 
 Transport = Callable[[str, Mapping[str, str], Mapping[str, Any], float], dict[str, Any]]
@@ -116,8 +116,11 @@ class OpenAICompatibleModel:
         }
         data = self._transport(self._url, headers, body, self._timeout)
         try:
-            content = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
+            choice = data["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise TruncatedResponseError("Chat Completions response was truncated")
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("unexpected Chat Completions response shape") from exc
         if not isinstance(content, str):
             raise ModelError("Chat Completions response contained no text")
@@ -170,6 +173,8 @@ class AnthropicModel:
             body["system"] = system
         data = self._transport(self._url, self._headers, body, self._timeout)
         try:
+            if data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+                raise TruncatedResponseError("Messages API response was truncated")
             text = "".join(
                 block["text"] for block in data["content"] if block.get("type") == "text"
             )

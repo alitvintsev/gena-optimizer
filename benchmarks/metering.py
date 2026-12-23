@@ -45,6 +45,11 @@ class UsageTransport:
                     )
         else:
             self.response_metadata["finish_reason"] = response.get("stop_reason")
+            usage = response.get("usage", {})
+            if isinstance(usage, Mapping) and "thinking_tokens" in usage:
+                self.response_metadata["reasoning_tokens"] = _token_count(
+                    usage.get("thinking_tokens")
+                )
         return response
 
 
@@ -59,10 +64,19 @@ def _normalize_usage(provider: str, response: dict[str, Any]) -> dict[str, int] 
     if provider == "openai":
         input_tokens = _token_count(usage.get("prompt_tokens"))
         output_tokens = _token_count(usage.get("completion_tokens"))
-        details = usage.get("prompt_tokens_details", {})
-        if not isinstance(details, Mapping):
+        raw_details = usage.get("prompt_tokens_details")
+        if raw_details is None:
+            details: Mapping[str, Any] = {}
+        elif isinstance(raw_details, Mapping):
+            details = raw_details
+        else:
             return None
-        cached = _token_count(details.get("cached_tokens", 0))
+        if "cached_tokens" in details:
+            cached = _token_count(details.get("cached_tokens"))
+        elif "prompt_cache_hit_tokens" in usage:
+            cached = _token_count(usage.get("prompt_cache_hit_tokens"))
+        else:
+            cached = 0
         cache_write = _token_count(details.get("cache_write_tokens", 0))
     else:
         input_tokens = _token_count(usage.get("input_tokens"))

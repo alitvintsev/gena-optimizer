@@ -135,6 +135,36 @@ latency, and complete call cost together. Provider behavior and outputs can vary
 between runs even with temperature zero. No paid run or model-quality result is
 included by the offline smoke.
 
+## Repeated-compaction offline smoke
+
+`python -m benchmarks.rolling` runs five successive compactions without network
+requests or credentials. One synthetic shipment conversation gains new turns,
+corrected measurements and sources, deadlines, and changed task states. Each
+rolling stage receives the previous retained context and the new turns; a
+separate full-history baseline retains all original turns. Both paths use the
+same answer instructions, model and response limit, preserve the current
+question, and store model answers as normal assistant turns. Gold annotations
+are separate from inputs and never enter model prompts or offline fake replies.
+
+The default fake summarizer returns an uninformative summary and the answerer
+returns `{}`; zero answer accuracy is expected. This checks state propagation,
+diagnostics and accounting, and provides no real model-quality results. The
+default threshold of one token forces the offline compaction path; it is not a
+production setting. The Python `run()` function accepts injected `ChatModel`
+instances and configurable compaction/answer settings; there is no live CLI.
+Pass existing `MeteredModel` instances using the same explicit counter to retain
+provider usage and prices. Missing usage or prices remains unknown.
+
+`--output artifacts/rolling-example` changes the default `artifacts/rolling/`
+destination. `results.jsonl` and `results.csv` record both paths at every stage,
+the compaction status/reason, estimated sizes using one shared counter, context
+and answer recall, exact forbidden-answer checks, correctness, call records and
+cumulative totals. `summary.json` and `report.md` compare both paths; rejected
+and failed summary calls remain included in totals. Context recall is a lexical
+regex proxy, not proof that a correction or exception was understood. The
+regression tests deliberately drop an early fact during the second compaction
+and verify that later stages continue detecting its loss.
+
 ## Summary budget and instruction study
 
 `python -m benchmarks.study` runs an offline development smoke. This separate
@@ -187,3 +217,28 @@ Outputs include the existing JSONL/CSV, metadata and report plus a development
 `calibration.json` or evaluation `study.json`. `checkpoint.jsonl` is flushed
 after each completed scenario. Use a new output directory for every run;
 existing study checkpoints are rejected to avoid accidental duplicate calls.
+
+## Research Modules (Fertility, Economics, Gate 0)
+
+All three modules run offline with zero network calls by default:
+
+```bash
+python -m benchmarks.economics --format markdown
+python -m benchmarks.fertility --format markdown
+python -m benchmarks.gate0 zero-baselines
+```
+
+- `benchmarks.economics`: exact analytical `K*` break-even calculator and
+  multi-turn trajectory simulator under warm vs. cold prefix caching, Cyrillic
+  fertility multipliers, asymmetric cheap-to-flagship pairs, and thrashing vs.
+  hysteresis.
+- `benchmarks.fertility`: deterministic RU/EN tokenizer fertility audit; pass
+  `--hf` (with `transformers` and `sentencepiece` installed) to benchmark
+  public Russian-adapted (`YandexGPT-5-Lite`, `T-pro`, `GigaChat`) and global
+  (`Qwen`, `DeepSeek`, `XProvence`, `LLMLingua-2`) Hugging Face tokenizers.
+- `benchmarks.gate0`: 30-case stratified RU/EN diagnostic suite (fact positions
+  balanced across `start`/`middle`/`late_older`, unique distractors, abstention
+  controls) with zero-cost baselines (`sliding_window`, `head_tail`,
+  `observation_masking`, explicit query-aware `bm25_select`) and a `2×2`
+  compaction factorial (`en_abs`, `ru_abs`, `en_rel`, `ru_rel`) supporting local
+  Ollama runs via `python -m benchmarks.gate0 live-ollama --ollama-model ... --limit N`.

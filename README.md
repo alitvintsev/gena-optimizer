@@ -155,6 +155,9 @@ as little as a summary can:
   no corrections; longer replies beginning with `NONE` are retained. It costs
   one more pass over the transcript.
 - If the result is not smaller than the input, the original is returned.
+- If the model explicitly reports truncation during summary or verification,
+  the entire compaction is rejected and the original history is returned,
+  without retrying.
 
 Pass `instructions=...` to say what matters in your domain. Measure quality on
 your own evaluation set before relying on it.
@@ -162,6 +165,51 @@ your own evaluation set before relying on it.
 Limits to know: the older turns are summarized in one call, so they must fit the
 summarizer's context window. Message content must be text. `summary_max_tokens`
 must be positive and applies to both summarization and verification.
+
+### Optional compaction diagnostics
+
+`optimize()` continues to return `list[Message]`. Use `run()` when you also need
+the outcome and sizes:
+
+```python
+result = compactor.run(messages)
+print(result.status, result.reason, result.tokens_before, result.tokens_after)
+messages = result.messages
+```
+
+`CompactionResult` has the same local size measures as `Pipeline.run()`
+(`tokens_before`, `tokens_after`, `tokens_saved`, `ratio`), plus:
+
+| Status | Reason | Returned messages |
+| --- | --- | --- |
+| `not_triggered` | `below_threshold` or `nothing_to_summarize` | Original |
+| `accepted` | `smaller` | Summary plus preserved messages |
+| `rejected` | `not_smaller` or `truncated_response` | Original |
+| `error` | `model_error` or `compaction_error` | Original |
+
+`run()` reports other declared `ModelError` and `CompactionError` failures with
+`error_type` containing only the exception class name. `optimize()` still raises
+these ordinary failures; unexpected exceptions propagate from both methods.
+Each result is independent, and the library does not log prompts, response text
+or exception messages. Returned `messages` still contain your conversation.
+Sizes are local counter estimates, not provider usage, cost, or a quality score.
+
+The built-in clients raise `TruncatedResponseError`, a `ModelError` subclass,
+for OpenAI-compatible `finish_reason="length"` and Anthropic
+`stop_reason="max_tokens"` or `"model_context_window_exceeded"`. Direct
+`complete()` and `summarize()` calls propagate it instead of returning partial
+text. `Compactor.optimize()` and `run()` catch this specific signal and preserve
+the input, including when verification is cut off. See the provider references
+for [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat)
+and [Anthropic stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons).
+
+Compatibility: public call signatures and the `ChatModel.complete() -> str`
+protocol are unchanged. Explicit truncation now causes an exception from a
+built-in client, and conservative fallback from Compactor. Missing or unknown
+stop metadata keeps the previous valid-text behavior. A custom `ChatModel`
+must raise `TruncatedResponseError` to signal truncation; plain strings carry
+no reliable completion status. A normally completed summary can still omit or
+alter facts, so this guard is not a losslessness guarantee.
 
 ## Models
 
@@ -199,12 +247,18 @@ API failures raise `ModelError`. The clients do not retry; pass your own
 
 ## Token counting
 
-Counts default to a rough estimate of four characters per token. For exact counts
-pass any `Callable[[str], int]`:
+Counts default to a rough estimate of four characters per token (an English rule
+of thumb). For Cyrillic/CJK conversations without external dependencies, use the
+script-aware estimator, or pass any exact `Callable[[str], int]`:
 
 ```python
-from gena_optimizer import Compactor, tiktoken_counter  # pip install "gena-optimizer[tiktoken]"
+from gena_optimizer import (
+    Compactor,
+    script_aware_counter,
+    tiktoken_counter,  # pip install "gena-optimizer[tiktoken]"
+)
 
+Compactor(model, token_counter=script_aware_counter(cyrillic_chars_per_token=3.2))
 Compactor(model, token_counter=tiktoken_counter())
 ```
 
@@ -226,6 +280,85 @@ class SlidingWindow(Optimizer):
         rest = [m for m in messages if m.role != "system"]
         return [*system, *rest[-self.keep :]]
 ```
+
+## Research Direction & Open Questions (Russian Context Compression)
+
+Single-turn multilingual RAG pruning is already well-served by encoder models
+such as `XProvence` and multilingual `LLMLingua-2`. The open research and
+engineering gap targeted by `gena-optimizer` is **stateful, multi-turn Russian
+context compaction** under real tokenizer fertility variance and modern
+prefix-caching economics.
+
+### Empirical motivation (verified offline & on 14 public tokenizers)
+
+- **21× wider tokenizer variance on Russian than English (`benchmarks/fertility.py`):**
+  across 14 production tokenizers on paired RU/EN dialogues, English token
+  density stays within a **5.8%** band (`5.30–5.61 chars/token`), whereas
+  Russian spans **2.25×** (`2.31 chars/token` on `cl100k_base`, `2.64` on
+  `MiniMax-M3.1-Flash`, `3.22` on `Qwen3/2.5`, `3.60` on `DeepSeek-V3`, versus
+  `4.78–4.80` on `GigaChat`/`T-pro-it-2.0` and `5.20` on `YandexGPT-5-Lite-8B`).
+  Model-agnostic heuristics (`chars/4` or `o200k_base`) either over-trigger
+  compaction on RU-adapted models or silently overflow/truncate on global models.
+- **Prefix-caching economics (`benchmarks/economics.py`):** under 50–90%
+  prefix-cache read discounts, naive same-model compaction on warm dialogues
+  invalidates the cached prefix and requires **K* ≈ 48–87 subsequent turns**
+  without re-compaction just to break even (and thrashing without
+  `min_savings_ratio` hysteresis yields strongly negative ROI). Positive ROI
+  concentrates in asymmetric *cheap compressor → flagship downstream* pairs,
+  cold-cache/inter-session TTL workloads, and pre-cache pruning.
+
+### Core Research Questions
+
+1. **RQ1 (Fertility-driven truncation vs. language degradation):** Does the
+   RU–EN factual retention gap observed in fixed-cap LLM compaction disappear
+   once (a) relative provider-token budgets, (b) prompt language and explicit
+   length targets, and (c) language-symmetric typography normalization (such as
+   Russian guillemets `«...»`) are controlled?
+2. **RQ2 (RU-adapted vs. global tokenizers & models):** How does the 2.25× spread
+   in Russian tokenization density between global models (`Qwen`, `DeepSeek`,
+   `MiniMax`) and Russian-adapted models (`YandexGPT-5-Lite`, `GigaChat3`,
+   `T-pro`) alter truncation rates, factual retention, and compaction break-even
+   point `K*`?
+3. **RQ3 (Cache- and fertility-aware routing frontier):** Across warm-cache vs.
+   cold-cache billing and multi-turn reuse, where is the exact quality–cost
+   Pareto frontier comparing *warm-prefix retention*, *zero-API baselines*
+   (`Sliding Window`, `Head+Tail`, `Observation Masking`), *multilingual
+   extractive pruners* (`XProvence`, `LLMLingua-2 XLM-R`), and *asymmetric
+   cheap-to-flagship compaction* with hysteresis?
+4. **RQ4 (Multi-turn Russian rolling drift & abstention):** Over 5–10 successive
+   compactions on realistic Russian multi-turn histories (4k–32k tokens), how do
+   fact updates, negations/exceptions, exact identifiers, and unanswerable
+   abstention degrade relative to full history and retrieval comparators?
+
+### Roadmap
+
+- **Stage A (Completed — Core safety, 2-layer scorer, K* simulator):**
+  explicit `TruncatedResponseError` fallback and `Compactor.run()` diagnostics,
+  `script_aware_token_count`, `target_summary_tokens`, `COMPACT_RU_INSTRUCTIONS`,
+  `min_savings_ratio` anti-thrashing guard, tool-pair and role-alternation
+  safety, hygiene fixes (CRLF JSON, URL-safe base64 stripping, non-inflating
+  line deduplication, JSON boolean CSV formatting), 2-layer evaluation passing
+  all 7 scorer contrasts (`benchmarks/dataset.py`), and deterministic `K*`
+  prefix-cache/fertility simulator (`benchmarks/economics.py`).
+- **Stage B (Completed — 14-tokenizer audit & Gate 0 harness):**
+  reproducible Cyrillic fertility benchmark (`benchmarks/fertility.py`) and
+  stratified Gate 0 factorial harness (`benchmarks/gate0.py`: randomized fact
+  positions `start`/`middle`/`late_older`, unique distractors, abstention
+  controls, zero-cost baselines, and `2×2` `EN/RU × abs/rel` compaction).
+- **Stage C (Next — Local Gate 0 pilots & scaled Russian rolling benchmark):**
+  run local zero-API-cost Gate 0 pilots via Ollama comparing global
+  high-fertility (`Qwen3.5-9B`, asymmetric `Qwen3.5-2B -> 9B`) vs. RU-adapted
+  (`YandexGPT-5-Lite-8B`, `GigaChat3.1-10B-A1.8B`); then scale to an open
+  Russian/English multi-turn rolling compaction benchmark (4k–32k tokens,
+  assistant/tool-side facts, grouped splits, multi-seed) alongside open Russian
+  benchmarks (`LIBRA Mini`, `OneRuler-ru`, `DRAGON`) and head-to-head
+  comparisons against `Observation Masking`, `XProvence`, and `LLMLingua-2`.
+- **Stage D (Policy router & publication):**
+  implement and validate a lightweight, dependency-free **cache- and
+  fertility-aware compaction router** (`keep-cache` vs. `pre-cache prune/mask`
+  vs. `asymmetric compact`) targeting **ACL/EMNLP Findings (Evaluation /
+  Efficiency / Resources)** or **LREC** (with early community validation at
+  **Dialogue / AINL**).
 
 ## Development
 

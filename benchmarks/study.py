@@ -62,6 +62,9 @@ def manifest(config):
     }
 
 
+_GRID_ORDER = {item["name"]: index for index, item in enumerate(GRID)}
+
+
 def select_variant(rows):
     """Choose only on development: eligibility, quality, safety, then savings/cost."""
     candidates = []
@@ -71,6 +74,11 @@ def select_variant(rows):
             row["compaction_status"] == "accepted" for row in group
         ):
             continue
+        has_complete_cost = all(row["cost_usd"] is not None for row in group)
+        known_cost = sum(row["cost_usd"] for row in group) if has_complete_cost else 0.0
+        # Deterministic tie-break prefers earlier grid entries (simpler format, smaller budget)
+        # rather than reverse-alphabetical mode names when prices are unknown.
+        grid_rank = -_GRID_ORDER.get(mode, len(_GRID_ORDER))
         score = (
             sum(row["correct"] for row in group) / len(group),
             sum(row["required_fact_recall"] for row in group) / len(group),
@@ -80,10 +88,12 @@ def select_variant(rows):
                 row["context_before"] - (row["context_after"] or row["context_before"])
                 for row in group
             ),
-            -sum(row["cost_usd"] if row["cost_usd"] is not None else float("inf") for row in group),
+            has_complete_cost,
+            -known_cost,
+            grid_rank,
         )
         candidates.append((score, mode))
-    return max(candidates)[1] if candidates else None
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
 def _write_json(path, value):

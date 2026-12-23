@@ -22,10 +22,10 @@ from gena_optimizer import (
     Compactor,
     Message,
     OpenAICompatibleModel,
-    Pipeline,
     PromptHygiene,
     approximate_token_count,
     count_message_tokens,
+    script_aware_counter,
     tiktoken_counter,
 )
 from gena_optimizer.compaction import DEFAULT_INSTRUCTIONS
@@ -63,7 +63,7 @@ def run_case(case, label, mode, config, summarizer, downstream, counter):
     messages += [Message("user", case["question"])]
     compactor_input = PromptHygiene().optimize(messages) if mode == "pipeline" else messages
     before = count_message_tokens(messages, counter)
-    status, error, answer = "not_applicable", None, ""
+    status, reason, error, answer = "not_applicable", "not_applicable", None, ""
     optimized = None
     phase = "optimization"
     started = time.perf_counter()
@@ -79,29 +79,26 @@ def run_case(case, label, mode, config, summarizer, downstream, counter):
             optimized = messages
         elif mode == "hygiene":
             optimized = PromptHygiene().optimize(messages)
-        elif mode == "pipeline":
-            optimized = (
-                Pipeline(PromptHygiene(), compactor, token_counter=counter).run(messages).messages
-            )
         else:
-            optimized = compactor.optimize(messages)
-        if mode in {"compact", "verified", "pipeline"}:
-            status = (
-                "not_triggered"
-                if not summarizer.records
-                else "rejected"
-                if optimized == compactor_input
-                else "accepted"
-            )
-        if optimized[-1] != compactor_input[-1]:
-            raise ValueError("current question did not survive optimization")
-        phase = "downstream"
-        answer = downstream.complete(optimized, max_tokens=config["answer_max_tokens"])
+            compaction_result = compactor.run(compactor_input)
+            status = compaction_result.status
+            reason = compaction_result.reason
+            if compaction_result.status == "error":
+                error = compaction_result.error_type or "CompactionError"
+            else:
+                optimized = compaction_result.messages
+        if optimized is not None:
+            if optimized[-1] != compactor_input[-1]:
+                raise ValueError("current question did not survive optimization")
+            phase = "downstream"
+            answer = downstream.complete(optimized, max_tokens=config["answer_max_tokens"])
     except Exception as exc:
         # Provider exceptions may contain headers or response text. Log only the type.
         error = type(exc).__name__
         if phase == "optimization":
             status = "error"
+            reason = "unexpected_error"
+            optimized = None
     records = [*summarizer.records, *downstream.records]
     result = {
         "id": case["id"],
@@ -109,6 +106,7 @@ def run_case(case, label, mode, config, summarizer, downstream, counter):
         "language": case["language"],
         "mode": mode,
         "compaction_status": status,
+        "compaction_reason": reason,
         "error": error,
         "context_before": before,
         "compactor_input_tokens": count_message_tokens(compactor_input, counter),
@@ -121,10 +119,11 @@ def run_case(case, label, mode, config, summarizer, downstream, counter):
         "scenario_latency_seconds": time.perf_counter() - started,
         "call_records": records,
         **aggregate_records(records),
-        **evaluate(answer, label, optimized or []),
+        **evaluate(answer, label, optimized or [], category=case["category"]),
     }
     if error:
         result["correct"] = False
+        result["semantic_correct"] = False
     return result
 
 
@@ -132,9 +131,15 @@ def token_counter(config):
     spec = config["token_counter"]
     if spec["kind"] == "approximate":
         return approximate_token_count
+    if spec["kind"] == "script_aware":
+        return script_aware_counter(
+            latin_chars_per_token=spec.get("latin_chars_per_token", 4.0),
+            cyrillic_chars_per_token=spec.get("cyrillic_chars_per_token", 2.5),
+            cjk_chars_per_token=spec.get("cjk_chars_per_token", 1.5),
+        )
     if spec["kind"] == "tiktoken":
         return tiktoken_counter(spec.get("encoding", "o200k_base"))
-    raise ValueError("token_counter.kind must be approximate or tiktoken")
+    raise ValueError("token_counter.kind must be approximate, script_aware, or tiktoken")
 
 
 def configuration(path=None):
@@ -145,12 +150,31 @@ def configuration(path=None):
             raise ValueError("unknown configuration fields")
         config.update(supplied)
     params = config["compaction"]
-    if set(params) != {"trigger_tokens", "keep_recent", "summary_max_tokens"}:
+    required_compaction = {"trigger_tokens", "keep_recent", "summary_max_tokens"}
+    optional_compaction = {
+        "target_summary_tokens",
+        "min_savings_ratio",
+        "preserve_tool_pairs",
+        "ensure_alternating_roles",
+    }
+    if not required_compaction.issubset(params) or set(params) - (
+        required_compaction | optional_compaction
+    ):
         raise ValueError("compaction must specify trigger_tokens, keep_recent, summary_max_tokens")
-    if any(type(value) is not int for value in params.values()):
+    if any(type(params[key]) is not int for key in required_compaction):
         raise ValueError("compaction parameters must be integers")
-    if min(params.values()) <= 0 or type(config["answer_max_tokens"]) is not int:
+    if (
+        min(params[key] for key in required_compaction) <= 0
+        or type(config["answer_max_tokens"]) is not int
+    ):
         raise ValueError("positive limits and keep_recent >= 1 are required")
+    target_tokens = params.get("target_summary_tokens")
+    if target_tokens is not None and (type(target_tokens) is not int or target_tokens <= 0):
+        raise ValueError("target_summary_tokens must be a positive integer")
+    if "min_savings_ratio" in params:
+        ratio = params["min_savings_ratio"]
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not (0 <= ratio < 1):
+            raise ValueError("min_savings_ratio must be in [0, 1)")
     if config["answer_max_tokens"] <= 0:
         raise ValueError("answer_max_tokens must be positive")
     for role in ("summarizer", "downstream"):
@@ -320,19 +344,61 @@ def compare(cases, labels, config, *, live=False, modes=MODES):
 
 def summarize(rows):
     calls = [call for row in rows for call in row["call_records"]]
+    known_context_rows = [r for r in rows if r["context_after"] is not None]
+    before_known = sum(r["context_before"] for r in known_context_rows)
+    after_known = sum(r["context_after"] for r in known_context_rows)
+    accepted_rows = [r for r in rows if r["compaction_status"] == "accepted"]
+    valid_rows = [r for r in rows if r["valid_answer"]]
+    extracted_valid_rows = [r for r in rows if r.get("extracted_valid_answer", r["valid_answer"])]
+    known_cost_rows = [r for r in rows if r["cost_usd"] is not None]
+    forbidden_sum = sum(r["forbidden_claims"] or 0 for r in rows)
+    norm_forbidden_sum = sum((r.get("normalized_forbidden_claims") or 0) for r in rows)
     return {
         "scenarios": len(rows),
         "errors": sum(row["error"] is not None for row in rows),
         "correct_rate": sum(row["correct"] for row in rows) / len(rows),
+        "semantic_correct_rate": sum(row.get("semantic_correct", row["correct"]) for row in rows)
+        / len(rows),
         "required_fact_recall": sum(r["required_fact_recall"] for r in rows) / len(rows),
+        "semantic_fact_recall": sum(
+            r.get("semantic_fact_recall", r["required_fact_recall"]) for r in rows
+        )
+        / len(rows),
         "context_fact_recall": sum(r["context_fact_recall"] for r in rows) / len(rows),
+        "strict_json_rate": len(valid_rows) / len(rows),
+        "extracted_json_rate": len(extracted_valid_rows) / len(rows),
         "invalid_answers": sum(not r["valid_answer"] for r in rows),
-        "forbidden_claims": sum(r["forbidden_claims"] or 0 for r in rows),
+        "forbidden_claims": forbidden_sum,
         "unknown_forbidden": sum(r["forbidden_claims"] is None for r in rows),
+        "forbidden_claim_rate_valid": (forbidden_sum / len(valid_rows)) if valid_rows else None,
+        "normalized_forbidden_claims": norm_forbidden_sum,
+        "unknown_normalized_forbidden": sum(
+            r.get("normalized_forbidden_claims") is None for r in rows
+        ),
+        "abstention_count": sum(bool(r.get("abstention_detected", False)) for r in rows),
         "compaction_status": dict(Counter(r["compaction_status"] for r in rows)),
+        "compaction_reasons": dict(Counter(r.get("compaction_reason") for r in rows)),
+        "accepted_scenarios": len(accepted_rows),
+        "accepted_correct_rate": (
+            sum(r["correct"] for r in accepted_rows) / len(accepted_rows) if accepted_rows else None
+        ),
+        "accepted_semantic_correct_rate": (
+            sum(r.get("semantic_correct", r["correct"]) for r in accepted_rows) / len(accepted_rows)
+            if accepted_rows
+            else None
+        ),
         "context_before": sum(r["context_before"] for r in rows),
-        "context_after_known": sum(r["context_after"] or 0 for r in rows),
+        "context_before_known": before_known,
+        "context_after_known": after_known,
+        "local_saved_ratio_known": (
+            (before_known - after_known) / before_known if before_known else 0.0
+        ),
         "unknown_contexts": sum(r["context_after"] is None for r in rows),
+        "completed_cost_per_case": (
+            sum(r["cost_usd"] for r in known_cost_rows) / len(known_cost_rows)
+            if known_cost_rows
+            else None
+        ),
         **aggregate_records(calls),
     }
 
@@ -363,12 +429,21 @@ def save(output, rows, metadata):
         for category in sorted({r["category"] for r in rows})
         if any(r["mode"] == mode and r["category"] == category for r in rows)
     }
+    by_lang = {
+        f"{mode}/{language}": summarize(
+            [r for r in rows if r["mode"] == mode and r["language"] == language]
+        )
+        for mode in sorted({r["mode"] for r in rows})
+        for language in sorted({r["language"] for r in rows})
+        if any(r["mode"] == mode and r["language"] == language for r in rows)
+    }
     summary = {
         "overall": summarize(rows),
         "by_mode": {
             mode: summarize([r for r in rows if r["mode"] == mode])
             for mode in sorted({r["mode"] for r in rows})
         },
+        "by_mode_language": by_lang,
         "by_mode_category": grouped,
     }
     (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
@@ -390,22 +465,28 @@ def save(output, rows, metadata):
         "",
         "A/R/N = compaction accepted / rejected / not triggered.",
         "Forbidden shows detected claims / answers that could not be checked.",
-        "| Mode/category | n | Correct | Facts | Forbidden/? | Errors | A/R/N | Context | "
-        "Calls | USD |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |",
+        "| Mode/category | n | Correct (Sem) | Acc-only | Facts | Forbidden/? | Errors | A/R/N | "
+        "Context (known pairs) | Calls | USD |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |",
     ]
-    for name, group in {**summary["by_mode"], **grouped}.items():
+    for name, group in {**summary["by_mode"], **by_lang, **grouped}.items():
         cost = "unknown" if group["cost_usd"] is None else f"{group['cost_usd']:.6f}"
         states = group["compaction_status"]
         counts = "/".join(
             str(states.get(state, 0)) for state in ("accepted", "rejected", "not_triggered")
         )
-        context = f"{group['context_before']} → {group['context_after_known']}"
+        context = f"{group['context_before_known']} → {group['context_after_known']}"
         if group["unknown_contexts"]:
             context += f" + {group['unknown_contexts']} unknown"
+        acc_only = (
+            "—"
+            if group["accepted_correct_rate"] is None
+            else f"{group['accepted_correct_rate']:.1%}"
+        )
         lines.append(
-            f"| {name} | {group['scenarios']} | {group['correct_rate']:.1%} | "
-            f"{group['required_fact_recall']:.1%} | "
+            f"| {name} | {group['scenarios']} | "
+            f"{group['correct_rate']:.1%} ({group['semantic_correct_rate']:.1%}) | "
+            f"{acc_only} | {group['required_fact_recall']:.1%} | "
             f"{group['forbidden_claims']}/{group['unknown_forbidden']} | "
             f"{group['errors']} | {counts} | {context} | {group['calls']} | {cost} |"
         )

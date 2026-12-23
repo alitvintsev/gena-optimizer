@@ -54,6 +54,7 @@ def smoke_installed() -> None:
         CallableModel,
         ChatModel,
         CompactionError,
+        CompactionResult,
         Compactor,
         GenaOptimizerError,
         Message,
@@ -63,6 +64,7 @@ def smoke_installed() -> None:
         Pipeline,
         PromptHygiene,
         Result,
+        TruncatedResponseError,
     )
 
     package_path = Path(gena_optimizer.__file__).resolve()
@@ -87,7 +89,7 @@ def smoke_installed() -> None:
         require(hasattr(gena_optimizer, name), f"Missing public export: {name}")
     require(issubclass(PromptHygiene, Optimizer), "PromptHygiene must implement Optimizer")
     require(issubclass(Compactor, Optimizer), "Compactor must implement Optimizer")
-    for error in (CompactionError, ModelError):
+    for error in (CompactionError, ModelError, TruncatedResponseError):
         require(issubclass(error, GenaOptimizerError), f"Invalid public error: {error.__name__}")
     # Import provider classes without creating clients, reading keys, or making requests.
     require(isinstance(AnthropicModel, type), "AnthropicModel is not a public class")
@@ -122,6 +124,20 @@ def smoke_installed() -> None:
     require(len(compacted) == 3, f"Unexpected compaction result: {compacted}")
     require(compacted[0] == messages[0] and compacted[-1] == messages[-1], "Lost retained turns")
     require("A short local summary." in compacted[1].content, "Local fake summary is missing")
+    diagnosed = Compactor(model, trigger_tokens=1, keep_recent=1, token_counter=len).run(messages)
+    require(isinstance(diagnosed, CompactionResult), "Compactor.run returned the wrong type")
+    require(diagnosed.status == "accepted" and diagnosed.tokens_saved > 0, "Diagnostics failed")
+
+    def truncated(messages: Sequence[Message], max_tokens: int) -> str:
+        raise TruncatedResponseError("Local fake reached its token limit")
+
+    guarded = Compactor(CallableModel(truncated), trigger_tokens=1, keep_recent=1)
+    require(guarded.optimize(messages) == messages, "Truncation fallback lost the original input")
+    rejected = guarded.run(messages)
+    require(
+        rejected.status == "rejected" and rejected.reason == "truncated_response",
+        "Truncation diagnostics failed",
+    )
     print(f"Installed wheel smoke OK: gena-optimizer {distribution.version} from {package_path}")
 
 
