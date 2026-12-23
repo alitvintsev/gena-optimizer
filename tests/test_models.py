@@ -10,6 +10,7 @@ from gena_optimizer import (
     approximate_token_count,
     count_message_tokens,
 )
+from gena_optimizer.errors import TruncatedResponseError
 
 MESSAGES = [Message("system", "Be brief."), Message("user", "Hi")]
 
@@ -58,11 +59,54 @@ def test_openai_compatible_without_key_and_custom_field(monkeypatch):
     assert transport.request["body"]["max_tokens"] == 1024
 
 
-@pytest.mark.parametrize("response", [{}, {"choices": []}, {"choices": [{"message": {}}]}])
+@pytest.mark.parametrize(
+    "response",
+    [{}, {"choices": []}, {"choices": [{"message": {}}]}, {"choices": [None]}],
+)
 def test_openai_compatible_bad_response(response):
     model = OpenAICompatibleModel("m", api_key="k", transport=Recorder(response))
-    with pytest.raises(ModelError):
+    with pytest.raises(ModelError) as error:
         model.complete(MESSAGES)
+    assert type(error.value) is ModelError
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"content": "PRIVATE_PARTIAL_TEXT"},
+        {"content": ""},
+        {"content": None},
+        {"content": None, "reasoning_content": "PRIVATE_REASONING"},
+        {"reasoning_content": "PRIVATE_REASONING"},
+    ],
+)
+def test_openai_compatible_rejects_truncated_response_before_reading_text(message):
+    transport = Recorder({"choices": [{"finish_reason": "length", "message": message}]})
+    model = OpenAICompatibleModel("m", api_key="PRIVATE_API_KEY", transport=transport)
+
+    with pytest.raises(TruncatedResponseError) as error:
+        model.complete(MESSAGES)
+
+    assert isinstance(error.value, ModelError)
+    assert "PRIVATE_PARTIAL_TEXT" not in str(error.value)
+    assert "PRIVATE_REASONING" not in str(error.value)
+    assert "PRIVATE_API_KEY" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"finish_reason": "stop"},
+        {},
+        {"finish_reason": None},
+        {"finish_reason": "provider_specific"},
+    ],
+)
+def test_openai_compatible_accepts_text_without_explicit_truncation(metadata):
+    choice = {"message": {"content": "Complete answer"}, **metadata}
+    model = OpenAICompatibleModel("m", transport=Recorder({"choices": [choice]}))
+
+    assert model.complete(MESSAGES) == "Complete answer"
 
 
 def test_anthropic_request_and_response():
@@ -89,8 +133,44 @@ def test_anthropic_requires_key(monkeypatch):
 
 def test_anthropic_bad_response():
     model = AnthropicModel("m", api_key="k", transport=Recorder({"error": "x"}))
-    with pytest.raises(ModelError):
+    with pytest.raises(ModelError) as error:
         model.complete(MESSAGES)
+    assert type(error.value) is ModelError
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "model_context_window_exceeded"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "PRIVATE_PARTIAL_TEXT"}],
+        [{"type": "text", "text": ""}],
+        [],
+        None,
+        [{"type": "thinking", "thinking": "PRIVATE_REASONING"}],
+    ],
+)
+def test_anthropic_rejects_truncated_response_before_reading_text(content, stop_reason):
+    transport = Recorder({"stop_reason": stop_reason, "content": content})
+    model = AnthropicModel("m", api_key="PRIVATE_API_KEY", transport=transport)
+
+    with pytest.raises(TruncatedResponseError) as error:
+        model.complete(MESSAGES)
+
+    assert isinstance(error.value, ModelError)
+    assert "PRIVATE_PARTIAL_TEXT" not in str(error.value)
+    assert "PRIVATE_REASONING" not in str(error.value)
+    assert "PRIVATE_API_KEY" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"stop_reason": "end_turn"}, {}, {"stop_reason": None}, {"stop_reason": "provider_specific"}],
+)
+def test_anthropic_accepts_text_without_explicit_truncation(metadata):
+    response = {"content": [{"type": "text", "text": "Complete answer"}], **metadata}
+    model = AnthropicModel("m", api_key="k", transport=Recorder(response))
+
+    assert model.complete(MESSAGES) == "Complete answer"
 
 
 def test_callable_model_and_protocol():

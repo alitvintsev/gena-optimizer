@@ -1,8 +1,18 @@
 """gena-optimizer: small, composable tools for shrinking LLM prompts and context."""
 
 from gena_optimizer.base import Optimizer
-from gena_optimizer.compaction import DEFAULT_INSTRUCTIONS, Compactor
-from gena_optimizer.errors import CompactionError, GenaOptimizerError, ModelError
+from gena_optimizer.compaction import (
+    COMPACT_RU_INSTRUCTIONS,
+    DEFAULT_INSTRUCTIONS,
+    CompactionResult,
+    Compactor,
+)
+from gena_optimizer.errors import (
+    CompactionError,
+    GenaOptimizerError,
+    ModelError,
+    TruncatedResponseError,
+)
 from gena_optimizer.hygiene import (
     DEFAULT_TRANSFORMS,
     PromptHygiene,
@@ -25,6 +35,8 @@ from gena_optimizer.tokens import (
     TokenCounter,
     approximate_token_count,
     count_message_tokens,
+    script_aware_counter,
+    script_aware_token_count,
     tiktoken_counter,
 )
 from gena_optimizer.types import Message, MessageLike, as_messages
@@ -32,12 +44,14 @@ from gena_optimizer.types import Message, MessageLike, as_messages
 __version__ = "0.1.0"
 
 __all__ = [
+    "COMPACT_RU_INSTRUCTIONS",
     "DEFAULT_INSTRUCTIONS",
     "DEFAULT_TRANSFORMS",
     "AnthropicModel",
     "CallableModel",
     "ChatModel",
     "CompactionError",
+    "CompactionResult",
     "Compactor",
     "GenaOptimizerError",
     "Message",
@@ -50,6 +64,7 @@ __all__ = [
     "Result",
     "TextTransform",
     "TokenCounter",
+    "TruncatedResponseError",
     "__version__",
     "approximate_token_count",
     "as_messages",
@@ -58,6 +73,8 @@ __all__ = [
     "dedupe_lines",
     "json_rows_to_csv",
     "minify_json",
+    "script_aware_counter",
+    "script_aware_token_count",
     "strip_base64",
     "strip_html",
     "tiktoken_counter",
