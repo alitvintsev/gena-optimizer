@@ -83,7 +83,7 @@ def collapse_whitespace(text: str) -> str:
 
 
 _FENCED_JSON = re.compile(
-    r"(```json[ \t]*\n)(.*?)(\n[ \t]*```[ \t]*\n?)", re.DOTALL | re.IGNORECASE
+    r"(```json[ \t]*\r?\n)(.*?)(\r?\n[ \t]*```[ \t]*\r?\n?)", re.DOTALL | re.IGNORECASE
 )
 
 
@@ -159,22 +159,55 @@ def _parse_json_container(candidate: str) -> dict[str, object] | list[object] | 
 # --------------------------------------------------------------------------- #
 
 _DATA_URI = re.compile(r"data:[\w/+.\-]+;base64,[A-Za-z0-9+/=]+")
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def _enclosing_token(text: str, start: int, end: int) -> str:
+    left = start
+    while left > 0 and not text[left - 1].isspace():
+        left -= 1
+    right = end
+    while right < len(text) and not text[right].isspace():
+        right += 1
+    return text[left:right]
+
+
+def _looks_like_url_or_path(token: str) -> bool:
+    stripped = token.strip("\"'()[]<>.,;:")
+    if _URL_SCHEME.match(stripped):
+        return True
+    return stripped.startswith("/") and stripped.count("/") >= 4
 
 
 def strip_base64(text: str, min_length: int = 200) -> str:
-    """Replace data URIs and base64 runs of at least ``min_length`` characters."""
+    """Replace data URIs and base64 runs of at least ``min_length`` characters.
+
+    Preserves long URLs and deep slash-delimited paths that happen to consist of
+    base64-compatible characters.
+    """
     text = _DATA_URI.sub("[base64 data omitted]", text)
     bare_run = re.compile(rf"[A-Za-z0-9+/]{{{min_length},}}={{0,2}}")
-    return bare_run.sub("[base64 data omitted]", text)
+
+    def _replace(match: re.Match[str]) -> str:
+        if _looks_like_url_or_path(_enclosing_token(text, match.start(), match.end())):
+            return match.group(0)
+        return "[base64 data omitted]"
+
+    return bare_run.sub(_replace, text)
 
 
 def dedupe_lines(text: str) -> str:
-    """Collapse consecutive identical lines (typical of logs) into one annotated line."""
+    """Collapse consecutive identical lines (typical of logs) when it saves characters."""
     out: list[str] = []
     for line, group in groupby(text.split("\n")):
         count = sum(1 for _ in group)
         if count > 1 and line.strip():
-            out.append(f"{line} [repeated {count}x]")
+            annotated = f"{line} [repeated {count}x]"
+            original_len = len(line) * count + (count - 1)
+            if len(annotated) < original_len:
+                out.append(annotated)
+            else:
+                out.extend([line] * count)
         else:
             out.extend([line] * count)
     return "\n".join(out)
@@ -248,8 +281,16 @@ def json_rows_to_csv(text: str) -> str:
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(header)
     for row in rows:
-        writer.writerow(["" if row[key] is None else row[key] for key in header])
+        writer.writerow([_csv_cell(row[key]) for key in header])
     return buffer.getvalue().rstrip("\n")
+
+
+def _csv_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return value
 
 
 def _as_table(data: object) -> list[dict[str, Any]] | None:
