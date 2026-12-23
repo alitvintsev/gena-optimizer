@@ -125,6 +125,70 @@ def fingerprint() -> str:
     return digest.hexdigest()
 
 
+_STRICT_LITERAL_CATEGORIES = frozenset({"code_json", "entity_ids"})
+_CASE_SENSITIVE_CATEGORIES = frozenset({"code_json", "entity_ids", "numbers_units", "sources"})
+_FENCED_JSON_ANSWER = re.compile(
+    r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$", re.DOTALL | re.IGNORECASE
+)
+_QUOTE_PAIRS = (
+    ("«", "»"),
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("„", "“"),
+    ("`", "`"),
+)
+_ABSTENTION_EXACT = frozenset(
+    {
+        "",
+        "не указано",
+        "не указан",
+        "не указаны",
+        "неизвестно",
+        "нет данных",
+        "недостаточно данных",
+        "отсутствует",
+        "не упоминается",
+        "unknown",
+        "not specified",
+        "not provided",
+        "not mentioned",
+        "insufficient data",
+        "insufficient information",
+        "missing",
+        "n/a",
+        "none",
+        "null",
+    }
+)
+_ABSTENTION_PREFIXES = (
+    "не указан",
+    "недостаточно данных",
+    "нет данных",
+    "недоступно в",
+    "отсутствует в",
+    "not specified",
+    "not provided",
+    "not mentioned",
+    "not available",
+    "insufficient data",
+    "insufficient information",
+    "cannot be determined",
+)
+_RU_PREDICATE_STEMS: dict[str, str] = {
+    "разрешено": r"разреш[её]н(?:о|а|ы)?",  # noqa: RUF001
+    "запрещено": r"запрещ[её]н(?:о|а|ы)?",  # noqa: RUF001
+    "выполнено": r"выполнен(?:о|а|ы)?",  # noqa: RUF001
+    "готово": r"готов(?:о|а|ы)?",  # noqa: RUF001
+    "ожидает": r"ожида(?:ет|ют|ние)",
+}
+_POLARITY_NEGATED_EQUIV: dict[str, tuple[str, ...]] = {
+    "разрешено": (r"\bне\s+запрещ[её]н(?:о|а|ы)?\b", r"\bдопускается\b"),  # noqa: RUF001
+    "allowed": (r"\bnot\s+forbidden\b", r"\bpermitted\b"),
+    "permitted": (r"\bnot\s+prohibited\b", r"\ballowed\b"),
+}
+
+
 def _unique_object(pairs: list[tuple]) -> dict:
     obj = dict(pairs)
     if len(obj) != len(pairs):
@@ -132,32 +196,170 @@ def _unique_object(pairs: list[tuple]) -> dict:
     return obj
 
 
-def evaluate(answer: str, label: dict, context: list[Message]) -> dict:
-    """Exact structured answer checks; context regex recall is a lexical proxy."""
+def _parse_json_string_dict(text: str) -> tuple[dict[str, str], bool]:
     try:
-        parsed = json.loads(answer, object_pairs_hook=_unique_object)
+        parsed = json.loads(text, object_pairs_hook=_unique_object)
         valid = isinstance(parsed, dict) and all(
             isinstance(value, str) for value in parsed.values()
         )
     except ValueError:
-        parsed, valid = {}, False
+        return {}, False
+    return (parsed if valid else {}), valid
+
+
+def extract_json_answer(answer: str) -> tuple[dict[str, str], bool, bool]:
+    """Parse strict JSON first, then fall back to a single fenced JSON block.
+
+    Returns ``(parsed, strict_valid, extracted_valid)`` so format compliance and
+    semantic accuracy remain strictly separated.
+    """
+    parsed, strict_valid = _parse_json_string_dict(answer)
+    if strict_valid:
+        return parsed, True, True
+    match = _FENCED_JSON_ANSWER.fullmatch(answer.strip())
+    if match:
+        extracted, extracted_valid = _parse_json_string_dict(match.group(1))
+        if extracted_valid:
+            return extracted, False, True
+    return {}, False, False
+
+
+def normalize_surface(value: str, *, category: str | None = None) -> str:
+    """Normalize language-symmetric surface quirks while keeping literals strict.
+
+    Strips wrapping quotes (including Russian guillemets ``«...»``), normalizes
+    NBSP to ASCII space, and removes trailing sentence punctuation on non-URLs.
+    Categories ``code_json`` and ``entity_ids`` remain character-strict.
+    """
+    if category in _STRICT_LITERAL_CATEGORIES:
+        return value.strip(" ")
+    cleaned = " ".join(value.replace("\u00a0", " ").replace("\u202f", " ").split())
+    changed = True
+    while changed and len(cleaned) >= 2:
+        changed = False
+        for left, right in _QUOTE_PAIRS:
+            if cleaned.startswith(left) and cleaned.endswith(right):
+                cleaned = cleaned[len(left) : len(cleaned) - len(right)].strip()
+                changed = True
+                break
+    if not cleaned.lower().startswith(("http://", "https://")):
+        cleaned = cleaned.rstrip(".;").strip()
+    if category not in _CASE_SENSITIVE_CATEGORIES:
+        cleaned = cleaned.casefold()
+    return cleaned
+
+
+def is_abstention_value(value: str) -> bool:
+    """Return True when a field value explicitly signals missing/unknown data."""
+    norm = normalize_surface(value, category=None)
+    if norm in _ABSTENTION_EXACT:
+        return True
+    return any(norm.startswith(prefix) for prefix in _ABSTENTION_PREFIXES)
+
+
+def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | None) -> bool:
+    norm_obs = normalize_surface(observed, category=category)
+    norm_forb = normalize_surface(forbidden_value, category=category)
+    if norm_obs == norm_forb:
+        return True
+    if category in _STRICT_LITERAL_CATEGORIES:
+        return False
+    low_obs = normalize_surface(observed, category=None)
+    low_forb = normalize_surface(forbidden_value, category=None)
+    stem = _RU_PREDICATE_STEMS.get(low_forb)
+    if stem and re.search(rf"(?<!\bне )(?<!\bnot )\b{stem}\b", low_obs):  # noqa: RUF001
+        return True
+    return any(re.search(pattern, low_obs) for pattern in _POLARITY_NEGATED_EQUIV.get(low_forb, ()))
+
+
+def evaluate(
+    answer: str,
+    label: dict,
+    context: list[Message],
+    *,
+    category: str | None = None,
+) -> dict:
+    """Two-layer deterministic scoring: strict JSON exact match + normalized semantic layer.
+
+    Layer 1 (``valid_answer``, ``correct``, ``required_fact_recall``, ``forbidden_claims``)
+    preserves exact-string schema evaluation. Layer 2 (``extracted_valid_answer``,
+    ``semantic_correct``, ``semantic_fact_recall``, ``extra_fields``,
+    ``abstention_detected``, ``abstention_correct``, ``normalized_forbidden_claims``)
+    separates formatting/typography quirks (e.g. Russian guillemets or markdown fences)
+    from semantic errors, polarity inversions, over-specification, and abstention.
+    """
+    parsed, strict_valid, extracted_valid = extract_json_answer(answer)
+    reference = label["reference_answer"]
     facts = label["required_facts"]
+    unanswerable = bool(label.get("unanswerable", False))
     text = "\n".join(message.content for message in context)
+
+    strict_parsed = parsed if strict_valid else {}
+    extra_fields = len(set(parsed) - set(reference)) if extracted_valid else 0
+
+    if unanswerable:
+        all_abstained = extracted_valid and all(
+            fact["field"] in parsed and is_abstention_value(parsed[fact["field"]]) for fact in facts
+        )
+        abstention_detected = all_abstained
+        abstention_correct: bool | None = bool(all_abstained and extra_fields == 0)
+        semantic_fact_recall = (
+            sum(
+                extracted_valid
+                and fact["field"] in parsed
+                and is_abstention_value(parsed[fact["field"]])
+                for fact in facts
+            )
+            / len(facts)
+            if facts
+            else 0.0
+        )
+        semantic_correct = bool(abstention_correct)
+    else:
+        abstention_detected = extracted_valid and any(
+            fact["field"] in parsed and is_abstention_value(parsed[fact["field"]]) for fact in facts
+        )
+        abstention_correct = None
+        semantic_fact_recall = sum(
+            extracted_valid
+            and fact["field"] in parsed
+            and normalize_surface(parsed[fact["field"]], category=category)
+            == normalize_surface(fact["value"], category=category)
+            for fact in facts
+        ) / len(facts)
+        semantic_correct = (
+            extracted_valid and set(parsed) == set(reference) and semantic_fact_recall == 1.0
+        )
+
     return {
-        "valid_answer": valid,
-        "correct": valid and parsed == label["reference_answer"],
+        "valid_answer": strict_valid,
+        "extracted_valid_answer": extracted_valid,
+        "correct": strict_valid and strict_parsed == reference,
+        "semantic_correct": semantic_correct,
         "required_fact_recall": sum(
-            valid and parsed.get(fact["field"]) == fact["value"] for fact in facts
+            strict_valid and strict_parsed.get(fact["field"]) == fact["value"] for fact in facts
         )
         / len(facts),
+        "semantic_fact_recall": semantic_fact_recall,
         "context_fact_recall": sum(
             bool(re.search(fact["context_pattern"], text, re.IGNORECASE | re.DOTALL))
             for fact in facts
         )
         / len(facts),
+        "extra_fields": extra_fields,
+        "abstention_detected": abstention_detected,
+        "abstention_correct": abstention_correct,
         "forbidden_claims": sum(
-            parsed.get(claim["field"]) == claim["value"] for claim in label["forbidden_claims"]
+            strict_parsed.get(claim["field"]) == claim["value"]
+            for claim in label["forbidden_claims"]
         )
-        if valid
+        if strict_valid
+        else None,
+        "normalized_forbidden_claims": sum(
+            claim["field"] in parsed
+            and _matches_forbidden(parsed[claim["field"]], claim["value"], category=category)
+            for claim in label["forbidden_claims"]
+        )
+        if extracted_valid
         else None,
     }

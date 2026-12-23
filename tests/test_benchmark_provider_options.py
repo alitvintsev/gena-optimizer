@@ -4,7 +4,12 @@ import pytest
 from benchmarks.metering import MeteredModel, UsageTransport
 from benchmarks.run import configuration, models
 
-from gena_optimizer import Message, OpenAICompatibleModel, approximate_token_count
+from gena_optimizer import (
+    Message,
+    OpenAICompatibleModel,
+    TruncatedResponseError,
+    approximate_token_count,
+)
 
 
 def test_reasoning_effort_is_forwarded_without_changing_answer_limit(tmp_path, monkeypatch):
@@ -79,12 +84,15 @@ def test_response_diagnostics_are_recorded_and_never_reused_after_failure():
         counter=approximate_token_count,
         transport=usage,
     )
-    assert client.complete([Message("user", "Question")]) == "partial"
+    with pytest.raises(TruncatedResponseError):
+        client.complete([Message("user", "Question")])
     assert client.records[0]["response_metadata"] == {
         "actual_model": "actual-test-model",
         "finish_reason": "length",
         "reasoning_tokens": 2,
     }
+    assert client.records[0]["usage"]["output_tokens"] == 5
+    assert client.records[0]["error"] == "TruncatedResponseError"
     with pytest.raises(RuntimeError):
         client.complete([Message("user", "Next")])
     assert client.records[1]["response_metadata"] == {}
