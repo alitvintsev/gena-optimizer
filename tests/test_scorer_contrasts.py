@@ -129,6 +129,10 @@ def test_contrast_3_format_separates_ru_guillemets_nbsp_and_fences_from_strict_l
     assert strict_res["semantic_correct"] is False
     assert normalize_surface('«{"ratio":0.0100}»', category="code_json") == '«{"ratio":0.0100}»'
 
+    # Typographic dashes (en-dash / em-dash) normalize in prose/time ranges, not in entity_ids.
+    assert normalize_surface("15:00\u201317:00", category="updated_facts") == "15:00-17:00"
+    assert normalize_surface("SN\u20134019", category="entity_ids") == "SN\u20134019"
+
 
 def test_contrast_4_overspecification_extra_fields_or_verbose_sentences_are_flagged():
     label = _ru_updated_label()

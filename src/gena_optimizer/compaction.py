@@ -221,14 +221,7 @@ class Compactor(Optimizer):
     def summarize(self, messages: list[Message]) -> str:
         """Return a summary, propagating errors including explicit truncation."""
         transcript = _render_transcript(messages)
-        closing = "Write the summary now."
-        if self.target_summary_tokens is not None:
-            closing = (
-                f"Target length: stay within about {self.target_summary_tokens} tokens and "
-                "finish cleanly without truncation. Prioritize exact values, identifiers, "
-                "negations/exceptions, and latest updates before background discussion.\n\n"
-                "Write the summary now."
-            )
+        closing = _build_closing(self.instructions, self.target_summary_tokens)
         summary = self._ask(self.instructions, f"{transcript}\n\n{closing}")
         if not summary:
             raise CompactionError("the model returned an empty summary")
@@ -250,6 +243,33 @@ class Compactor(Optimizer):
 
     def _tokens(self, messages: list[Message]) -> int:
         return count_message_tokens(messages, self.token_counter)
+
+
+def _is_cyrillic_dominant(text: str) -> bool:
+    cyrillic = sum(1 for ch in text if "\u0400" <= ch <= "\u052f")
+    latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
+    return cyrillic > latin
+
+
+def _build_closing(instructions: str, target_summary_tokens: int | None) -> str:
+    if _is_cyrillic_dominant(instructions):
+        if target_summary_tokens is None:
+            return "Напиши сводку сейчас."
+        return (
+            f"Целевой объём: уложись примерно в {target_summary_tokens} токенов и "
+            "заверши сводку полностью без обрыва. Сохраняй исходный язык диалога и "
+            "в первую очередь точные числа, единицы, идентификаторы, запреты/исключения "
+            "и последние обновления.\n\n"
+            "Напиши сводку сейчас."
+        )
+    if target_summary_tokens is None:
+        return "Write the summary now."
+    return (
+        f"Target length: stay within about {target_summary_tokens} tokens and "
+        "finish cleanly without truncation. Prioritize exact values, identifiers, "
+        "negations/exceptions, and latest updates before background discussion.\n\n"
+        "Write the summary now."
+    )
 
 
 def _render_transcript(messages: list[Message]) -> str:

@@ -11,6 +11,7 @@ from benchmarks.gate0 import (
     FACTORIAL_LLM_MODES,
     QUERY_AGNOSTIC_ZERO_MODES,
     QUERY_AWARE_ZERO_MODES,
+    _select_stratified,
     apply_bm25_select,
     apply_head_tail,
     apply_observation_masking,
@@ -93,11 +94,40 @@ def test_gate0_2x2_factorial_routes_language_and_relative_target_budget():
     en_calls = [item for item in seen if item[0] == DEFAULT_INSTRUCTIONS]
     ru_calls = [item for item in seen if item[0] == COMPACT_RU_INSTRUCTIONS]
     assert len(en_calls) == 4 and len(ru_calls) == 4
-    with_target = [item for item in seen if "Target length:" in item[1]]
-    without_target = [item for item in seen if "Target length:" not in item[1]]
-    assert len(with_target) == 4 and len(without_target) == 4
+    en_with_target = [item for item in en_calls if "Target length:" in item[1]]
+    ru_with_target = [item for item in ru_calls if "Целевой объём:" in item[1]]
+    with_target = [*en_with_target, *ru_with_target]
+    without_target = [item for item in seen if item not in with_target]
+    assert len(en_with_target) == 2 and len(ru_with_target) == 2
+    assert len(without_target) == 4
     assert all(max_tok == 256 for _, _, max_tok in without_target)
     assert all(max_tok >= 384 for _, _, max_tok in with_target)
+
+
+def test_select_stratified_balances_languages_positions_and_unanswerable(tmp_path):
+    cases, _ = build_gate0_suite()
+    subset = _select_stratified(cases, 10)
+    assert len(subset) == 10
+    assert Counter(c["language"] for c in subset) == {"ru": 5, "en": 5}
+    assert Counter((c["language"], c["unanswerable"]) for c in subset) == {
+        ("ru", False): 4,
+        ("ru", True): 1,
+        ("en", False): 4,
+        ("en", True): 1,
+    }
+    for lang in ("ru", "en"):
+        positions = {
+            c["fact_position"] for c in subset if c["language"] == lang and not c["unanswerable"]
+        }
+        assert positions == {"start", "middle", "late_older"}
+
+    assert main(["smoke-all", "--limit", "4", "--output", str(tmp_path)]) == 0
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "results.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    llm_rows = [r for r in rows if r["mode"] in FACTORIAL_LLM_MODES]
+    assert llm_rows and all(r["summary_text"] == "Offline synthetic summary." for r in llm_rows)
 
 
 def test_zero_baselines_preserve_system_and_question():

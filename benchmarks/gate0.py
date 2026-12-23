@@ -40,6 +40,7 @@ from gena_optimizer import (
     script_aware_token_count,
     tiktoken_counter,
 )
+from gena_optimizer.compaction import SUMMARY_HEADER
 from gena_optimizer.tokens import TokenCounter
 
 from .dataset import evaluate
@@ -1089,6 +1090,13 @@ def run_gate0_case(
         scored["correct"] = False
         scored["semantic_correct"] = False
 
+    summary_text: str | None = None
+    if optimized is not None:
+        for msg in optimized:
+            if msg.content.startswith(SUMMARY_HEADER):
+                summary_text = msg.content[len(SUMMARY_HEADER) :]
+                break
+
     return {
         "id": case["id"],
         "category": case["category"],
@@ -1103,6 +1111,7 @@ def run_gate0_case(
         "context_before": before,
         "context_after": after,
         "saved_ratio": ((before - after) / before) if (after is not None and before > 0) else None,
+        "summary_text": summary_text,
         "answer": answer,
         "scenario_latency_seconds": time.perf_counter() - started,
         "call_records": records,
@@ -1234,16 +1243,20 @@ def build_ollama_model(
     base_url: str = "http://localhost:11434/v1",
     stages: tuple[str, ...] = ("downstream",),
     timeout: float = 180.0,
+    reasoning_effort: str | None = None,
 ) -> MeteredModel:
     """Create a MeteredModel talking to a local Ollama OpenAI-compatible server."""
     transport = UsageTransport("openai")
+    extra_body: dict[str, Any] = {"temperature": 0}
+    if reasoning_effort is not None:
+        extra_body["reasoning_effort"] = reasoning_effort
     client = OpenAICompatibleModel(
         model_name,
         api_key="ollama",
         base_url=base_url,
         max_tokens_field="max_tokens",
         timeout=timeout,
-        extra_body={"temperature": 0},
+        extra_body=extra_body,
         transport=transport,
     )
     return MeteredModel(
@@ -1253,6 +1266,22 @@ def build_ollama_model(
         transport=transport,
         stages=stages,
     )
+
+
+def _select_stratified(cases: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Select a deterministic balanced RU/EN subset across categories, positions, and abstention."""
+    half_ru = max(1, (limit + 1) // 2)
+    half_en = limit - half_ru
+    selected: list[dict[str, Any]] = []
+    # Deterministic index order interleaving categories, positions, and unanswerable controls:
+    # 0=num-start, 4=neg-mid, 8=upd-late, 9=eid-start, 12=abs-01, 1=num-mid, 5=neg-late,
+    # 6=upd-start, 10=eid-mid, 13=abs-02, 2=num-late, 3=neg-start, 7=upd-mid, 11=eid-late, 14=abs-03
+    order = (0, 4, 8, 9, 12, 1, 5, 6, 10, 13, 2, 3, 7, 11, 14)
+    for lang, quota in (("ru", half_ru), ("en", half_en)):
+        lang_cases = [c for c in cases if c["language"] == lang]
+        ranked = [lang_cases[i] for i in order if i < len(lang_cases)]
+        selected.extend(ranked[:quota])
+    return selected
 
 
 def run_gate0(
@@ -1269,11 +1298,7 @@ def run_gate0(
     if limit is not None:
         if limit <= 0:
             raise ValueError("limit must be positive")
-        # Balanced RU/EN prefix selection when limit < len(cases)
-        ru = [c for c in cases if c["language"] == "ru"]
-        en = [c for c in cases if c["language"] == "en"]
-        half = max(1, limit // 2)
-        selected = [*ru[:half], *en[: max(0, limit - half)]]
+        selected = _select_stratified(cases, limit)
     else:
         selected = cases
 
@@ -1342,6 +1367,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ollama-downstream", help="Optional separate Ollama downstream")
     parser.add_argument("--base-url", default="http://localhost:11434/v1")
     parser.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high"),
+        help="Optional reasoning_effort passed to Ollama OpenAI endpoint (e.g. none for Qwen3.5)",
+    )
+    parser.add_argument(
         "--counter",
         choices=("script_aware", "o200k"),
         default="script_aware",
@@ -1399,10 +1429,18 @@ def main(argv: list[str] | None = None) -> int:
             "live-ollama requires --ollama-model or both --ollama-summarizer/--ollama-downstream"
         )
     summarizer = build_ollama_model(
-        sum_name, counter=counter, base_url=args.base_url, stages=("summary", "verification")
+        sum_name,
+        counter=counter,
+        base_url=args.base_url,
+        stages=("summary", "verification"),
+        reasoning_effort=args.reasoning_effort,
     )
     downstream = build_ollama_model(
-        down_name, counter=counter, base_url=args.base_url, stages=("downstream",)
+        down_name,
+        counter=counter,
+        base_url=args.base_url,
+        stages=("downstream",),
+        reasoning_effort=args.reasoning_effort,
     )
     res = run_gate0(
         modes=ALL_MODES,

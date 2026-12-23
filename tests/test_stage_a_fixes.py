@@ -118,8 +118,21 @@ def test_compactor_target_summary_tokens_and_ru_instructions():
     )
     res = compactor.run(messages)
     assert res.status == "accepted"
-    assert "about 180 tokens" in seen[0][0][1].content
+    assert "примерно в 180 токенов" in seen[0][0][1].content
+    assert "Напиши сводку сейчас." in seen[0][0][1].content
     assert seen[0][0][0].content == COMPACT_RU_INSTRUCTIONS
+
+    en_compactor = Compactor(
+        CallableModel(complete),
+        trigger_tokens=1,
+        keep_recent=1,
+        summary_max_tokens=512,
+        target_summary_tokens=180,
+        token_counter=len,
+    )
+    assert en_compactor.run(messages).status == "accepted"
+    assert "about 180 tokens" in seen[1][0][1].content
+    assert "Write the summary now." in seen[1][0][1].content
 
 
 def test_compactor_preserves_tool_pairs_and_optional_role_alternation():

@@ -233,7 +233,14 @@ def normalize_surface(value: str, *, category: str | None = None) -> str:
     """
     if category in _STRICT_LITERAL_CATEGORIES:
         return value.strip(" ")
-    cleaned = " ".join(value.replace("\u00a0", " ").replace("\u202f", " ").split())
+    cleaned = (
+        value.replace("\u00a0", " ")
+        .replace("\u202f", " ")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .replace("\u2212", "-")
+    )
+    cleaned = " ".join(cleaned.split())
     changed = True
     while changed and len(cleaned) >= 2:
         changed = False
