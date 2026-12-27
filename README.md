@@ -368,14 +368,15 @@ prefix-caching economics.
      `YandexGPT-5-Lite` (`5.2 chars/tok`) and falsely reject real token savings,
      motivating `calibrated_script_counter(preset)` and uncensored
      `CompactionResult.candidate_summary`.
-- **Stage C (In Progress — 4k–16k multi-turn rolling benchmark):**
-  multi-round rolling benchmark (`benchmarks/stage_c.py`, 3 sequential rounds,
-  50% tool-only facts breaking `observation_masking`, cross-turn coreferent
-  updates with same-entity distractors breaking `bm25_select`, bounded
-  `sublinear_summary_target`, localized RU/EN prompts, and calibrated counters),
-  scaling to live local & asymmetric (`GigaChat3.1 -> Qwen3.5-9B`) runs alongside
-  open Russian benchmarks (`LIBRA Mini`, `OneRuler-ru`) and extractive pruners
-  (`XProvence`, `LLMLingua-2`).
+- **Stage C (In Progress — 4k–16k multi-turn rolling benchmark v2):**
+  24-session independent rolling benchmark (`benchmarks/stage_c.py`, `12 RU + 12 EN`
+  disjoint from Gate 0, 15 diverse operational noise templates, 3 guaranteed sequential
+  compactions across `yandex`/`gigachat`/`qwen`/`o200k`, balanced `tool_only` across
+  R1–R3 breaking `observation_masking`/`head_tail`, `cross_turn_update` breaking
+  query-time `bm25_select`, `num_ctx` silent-truncation guard, localized 1:1 RU/EN
+  prompts, and calibrated counters), ready for live local & asymmetric
+  (`GigaChat3.1 -> Qwen3.5-9B`) runs alongside open Russian benchmarks (`LIBRA Mini`,
+  `OneRuler-ru`) and extractive pruners (`XProvence`, `LLMLingua-2`).
 - **Stage D (Policy router & publication):**
   implement and validate a lightweight, dependency-free **cache- and
   fertility-aware compaction router** (`keep-cache` vs. `pre-cache prune/mask`

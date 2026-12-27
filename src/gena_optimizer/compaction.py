@@ -238,7 +238,7 @@ class Compactor(Optimizer):
         effective_instructions = (
             auto_language_instructions(older) if self.language_matched else self.instructions
         )
-        use_ru_frame = self.language_matched and _is_cyrillic_dominant(effective_instructions)
+        use_ru_frame = _is_cyrillic_dominant(effective_instructions)
 
         try:
             text = self.summarize(older, instructions=effective_instructions)
@@ -249,19 +249,21 @@ class Compactor(Optimizer):
                 raise
             reason = "model_error" if isinstance(exc, ModelError) else "compaction_error"
             return unchanged("error", reason, exc)
+        # Strip any repeated summary header echoed by the model during rolling compactions.
+        cleaned_text = _strip_summary_headers(text)
         header = SUMMARY_HEADER_RU if use_ru_frame else SUMMARY_HEADER
         ack = _DEFAULT_ROLE_ACK_RU if use_ru_frame else _DEFAULT_ROLE_ACK
-        summary_turns = [Message("user", header + text)]
+        summary_turns = [Message("user", header + cleaned_text)]
         if self.ensure_alternating_roles and recent and recent[0].role == "user":
             summary_turns.append(Message("assistant", ack))
         compacted = [*system, *summary_turns, *recent]
         after = self._tokens(compacted)
         if after >= before:
-            return unchanged("rejected", "not_smaller", candidate_summary=text)
+            return unchanged("rejected", "not_smaller", candidate_summary=cleaned_text)
         if self.min_savings_ratio > 0.0 and (before - after) / before < self.min_savings_ratio:
-            return unchanged("rejected", "below_min_savings", candidate_summary=text)
+            return unchanged("rejected", "below_min_savings", candidate_summary=cleaned_text)
         return CompactionResult(
-            compacted, before, after, "accepted", "smaller", candidate_summary=text
+            compacted, before, after, "accepted", "smaller", candidate_summary=cleaned_text
         )
 
     def summarize(self, messages: list[Message], *, instructions: str | None = None) -> str:
@@ -298,8 +300,28 @@ class Compactor(Optimizer):
         return count_message_tokens(messages, self.token_counter)
 
 
+def _strip_summary_headers(text: str) -> str:
+    """Remove echoed summary headers from the start of rolling summaries."""
+    cleaned = text.lstrip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in (
+            SUMMARY_HEADER.strip(),
+            SUMMARY_HEADER_RU.strip(),
+        ):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :].lstrip()
+                changed = True
+    return cleaned or text
+
+
 def _is_cyrillic_dominant(text: str) -> bool:
-    cyrillic = sum(1 for ch in text if "\u0400" <= ch <= "\u052f")
+    cyrillic = sum(
+        1
+        for ch in text
+        if ("\u0400" <= ch <= "\u052f" or "\u2de0" <= ch <= "\u2dff" or "\ua640" <= ch <= "\ua69f")
+    )
     latin = sum(1 for ch in text if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
     return cyrillic > latin
 

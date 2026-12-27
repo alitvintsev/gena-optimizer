@@ -942,7 +942,12 @@ def apply_head_tail(
     return [*system, *head, marker, *recent]
 
 
-def apply_observation_masking(messages: list[Message], *, keep_recent: int = 3) -> list[Message]:
+def apply_observation_masking(
+    messages: list[Message],
+    *,
+    keep_recent: int = 3,
+    roles: frozenset[str] = frozenset({"assistant", "tool"}),
+) -> list[Message]:
     """Query-agnostic $0 baseline (arXiv:2508.21433): mask older assistant/tool outputs."""
     system = [m for m in messages if m.role == "system"]
     dialogue = [m for m in messages if m.role != "system"]
@@ -950,7 +955,7 @@ def apply_observation_masking(messages: list[Message], *, keep_recent: int = 3) 
     older, recent = dialogue[:split], dialogue[split:]
     masked = [
         Message(m.role, f"[Earlier {m.role} output omitted ({len(m.content)} chars)]")
-        if m.role in {"assistant", "tool"}
+        if (m.role in roles and not m.content.startswith("[Earlier "))
         else m
         for m in older
     ]
@@ -963,6 +968,7 @@ def apply_bm25_select(
     keep_recent: int = 3,
     budget_ratio: float = 0.35,
     counter: TokenCounter = script_aware_token_count,
+    preserve_tool_pairs: bool = False,
 ) -> list[Message]:
     """Query-aware $0 retrieval comparator: select older turns ranked by Okapi BM25 vs question."""
     system = [m for m in messages if m.role == "system"]
@@ -996,14 +1002,25 @@ def apply_bm25_select(
         scored.append((score, idx))
 
     older_budget = max(1, round(count_message_tokens(older, counter) * budget_ratio))
-    chosen_indices: list[int] = []
+    chosen_indices: set[int] = set()
     used = 0
     for _, idx in sorted(scored, key=lambda item: (-item[0], item[1])):
-        msg_tok = counter(older[idx].content) + 4
-        if chosen_indices and used + msg_tok > older_budget:
+        add_group = [idx]
+        if (
+            preserve_tool_pairs
+            and older[idx].role == "tool"
+            and idx > 0
+            and older[idx - 1].role == "assistant"
+            and (idx - 1) not in chosen_indices
+        ):
+            add_group = [idx - 1, idx]
+        group_tok = sum(counter(older[i].content) + 4 for i in add_group if i not in chosen_indices)
+        if chosen_indices and used + group_tok > older_budget:
             continue
-        chosen_indices.append(idx)
-        used += msg_tok
+        for i in add_group:
+            if i not in chosen_indices:
+                chosen_indices.add(i)
+        used += group_tok
     selected = [older[idx] for idx in sorted(chosen_indices)]
     return [*system, *selected, *recent]
 

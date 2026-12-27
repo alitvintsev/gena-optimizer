@@ -279,6 +279,12 @@ def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_item
     assert is_abstention_value("unavailable") is True
     assert is_abstention_value("не измерена") is True
     assert is_abstention_value("не выбрана") is True
+    assert is_abstention_value("ещё не назначены") is True
+    assert is_abstention_value("пока не выбраны") is True
+    assert is_abstention_value("not yet assigned") is True
+    assert normalize_surface("1,80 А", category="numbers_units") == normalize_surface(
+        "1,80 A", category="numbers_units"
+    )
     assert ok_res["abstention_detected"] is True
     assert ok_res["abstention_correct"] is True
     assert ok_res["semantic_correct"] is True

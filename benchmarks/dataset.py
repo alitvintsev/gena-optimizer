@@ -190,6 +190,18 @@ _ABSTENTION_PREFIXES = (
     "не назначен",
     "не определен",
     "не определ",
+    "ещё не назначен",
+    "еще не назначен",
+    "ещё не измерен",
+    "еще не измерен",
+    "ещё не выбран",
+    "еще не выбран",
+    "ещё не определ",
+    "еще не определ",
+    "пока не назначен",
+    "пока не измерен",
+    "пока не выбран",
+    "пока не определ",
     "недостаточно данных",
     "нет данных",
     "недоступно",
@@ -202,6 +214,11 @@ _ABSTENTION_PREFIXES = (
     "not chosen",
     "not decided",
     "not assigned",
+    "not yet assigned",
+    "not yet measured",
+    "not yet chosen",
+    "not yet decided",
+    "not yet determined",
     "unavailable",
     "insufficient data",
     "insufficient information",
@@ -293,6 +310,9 @@ def normalize_surface(value: str, *, category: str | None = None) -> str:
                 break
     if not cleaned.lower().startswith(("http://", "https://")):
         cleaned = cleaned.rstrip(".;").strip()
+    if category == "numbers_units":
+        # Normalize Cyrillic/Latin Ampere homoglyph (U+0410 <-> U+0041) after whitespace.
+        cleaned = re.sub(r"(?<=\s)\u0410(?=$|\s)", "A", cleaned)
     if category not in _CASE_SENSITIVE_CATEGORIES:
         cleaned = cleaned.casefold()
     return cleaned

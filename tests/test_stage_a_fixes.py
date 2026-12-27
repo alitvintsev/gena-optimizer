@@ -144,6 +144,21 @@ def test_compactor_language_matched_routes_ru_and_en_with_localized_headers():
     assert seen[0][0] == COMPACT_RU_INSTRUCTIONS and "Целевой объём:" in seen[0][1]
     assert seen[1][0] == COMPACT_EN_STRUCTURED_INSTRUCTIONS and "Target length:" in seen[1][1]
 
+    # Explicit Russian instructions (even with language_matched=False) use SUMMARY_HEADER_RU
+    # and strip echoed headers during rolling compactions.
+    echo_comp = Compactor(
+        CallableModel(lambda m, n: SUMMARY_HEADER_RU + "Повторённая сводка."),
+        trigger_tokens=1,
+        keep_recent=1,
+        instructions=COMPACT_RU_INSTRUCTIONS,
+        language_matched=False,
+        token_counter=len,
+    )
+    echo_res = echo_comp.run(ru_msgs)
+    assert echo_res.status == "accepted"
+    assert echo_res.messages[0].content == SUMMARY_HEADER_RU + "Повторённая сводка."
+    assert echo_res.candidate_summary == "Повторённая сводка."
+
 
 def test_compactor_target_summary_tokens_and_ru_instructions():
     seen = []
