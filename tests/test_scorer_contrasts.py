@@ -114,6 +114,19 @@ def test_contrast_3_format_separates_ru_guillemets_nbsp_and_fences_from_strict_l
     assert fenced_res["correct"] is False
     assert fenced_res["semantic_correct"] is True
 
+    # Leaked decoder special tokens (e.g., <|function_call|>) fail strict validity (Layer 1)
+    # but pass Layer 2 semantic extraction, while surrounding prose stays rejected.
+    tok_wrapped = '<|function_call|>{"date":"21 ноября","room":"Янтарь","coordinator":"Олег"}'
+    tok_res = evaluate(tok_wrapped, label, [], category="updated_facts")
+    assert tok_res["valid_answer"] is False
+    assert tok_res["extracted_valid_answer"] is True
+    assert tok_res["semantic_correct"] is True
+    prose_wrapped = 'Answer: {"date":"21 ноября","room":"Янтарь","coordinator":"Олег"}'
+    assert (
+        evaluate(prose_wrapped, label, [], category="updated_facts")["extracted_valid_answer"]
+        is False
+    )
+
     # Strict literal categories (code_json, entity_ids) MUST NOT forgive quote/case/numeric edits.
     code_label = {
         "id": "code_json-ru-01",

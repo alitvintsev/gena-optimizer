@@ -131,6 +131,7 @@ _CASE_SENSITIVE_CATEGORIES = frozenset({"code_json", "entity_ids", "numbers_unit
 _FENCED_JSON_ANSWER = re.compile(
     r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```[ \t]*$", re.DOTALL | re.IGNORECASE
 )
+_DECODER_SPECIAL_TOKEN_EDGE = re.compile(r"^(?:<\|[^|>]{1,40}\|>\s*)+|(?:\s*<\|[^|>]{1,40}\|>)+$")
 _QUOTE_PAIRS = (
     ("«", "»"),
     ('"', '"'),
@@ -268,11 +269,12 @@ def _parse_json_string_dict(text: str, *, allow_null: bool = False) -> tuple[dic
 
 
 def extract_json_answer(answer: str) -> tuple[dict[str, str], bool, bool]:
-    """Parse strict JSON first, then fall back to fenced JSON or JSON null values.
+    """Parse strict JSON first, then fall back to fenced JSON, special tokens, or JSON null.
 
     Returns ``(parsed, strict_valid, extracted_valid)`` so format compliance and
     semantic accuracy remain strictly separated. Layer 2 maps JSON ``null`` values
-    to empty strings so abstention and forbidden-claim scoring still execute.
+    to empty strings and strips leaked decoder special tokens (``<|...|>``) or
+    Markdown JSON fences without accepting surrounding prose.
     """
     parsed, strict_valid = _parse_json_string_dict(answer, allow_null=False)
     if strict_valid:
@@ -280,7 +282,12 @@ def extract_json_answer(answer: str) -> tuple[dict[str, str], bool, bool]:
     parsed_null, valid_null = _parse_json_string_dict(answer, allow_null=True)
     if valid_null:
         return parsed_null, False, True
-    match = _FENCED_JSON_ANSWER.fullmatch(answer.strip())
+    stripped = _DECODER_SPECIAL_TOKEN_EDGE.sub("", answer.strip()).strip()
+    if stripped and stripped != answer.strip():
+        parsed_tok, valid_tok = _parse_json_string_dict(stripped, allow_null=True)
+        if valid_tok:
+            return parsed_tok, False, True
+    match = _FENCED_JSON_ANSWER.fullmatch(stripped)
     if match:
         extracted, extracted_valid = _parse_json_string_dict(match.group(1), allow_null=True)
         if extracted_valid:
@@ -328,7 +335,7 @@ def is_abstention_value(value: str) -> bool:
 
 def _extract_json_field_candidates(answer: str) -> dict[str, list[str]] | None:
     """Best-effort dict extraction supporting list[str] values for forbidden-claim auditing."""
-    raw = answer.strip()
+    raw = _DECODER_SPECIAL_TOKEN_EDGE.sub("", answer.strip()).strip()
     match = _FENCED_JSON_ANSWER.fullmatch(raw)
     candidate = match.group(1) if match else raw
     try:

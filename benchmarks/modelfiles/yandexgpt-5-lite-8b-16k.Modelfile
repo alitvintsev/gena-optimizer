@@ -1,0 +1,22 @@
+# Verified 16k-context Modelfile for yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M on Ollama.
+# Fixes two issues discovered during Gate 0 & Stage C preflights:
+# 1. Restores `system`, `assistant`, and `tool` roles (dropped by Ollama's auto-converted GGUF template).
+# 2. Sets num_ctx=16384 (native llama.context_length=32768) so 4k-16k dialogues are not silently left-truncated.
+# Usage:
+#   ollama pull hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M
+#   ollama create yandexgpt-5-lite-8b-16k -f benchmarks/modelfiles/yandexgpt-5-lite-8b-16k.Modelfile
+FROM hf.co/yandex/YandexGPT-5-Lite-8B-instruct-GGUF:Q4_K_M
+TEMPLATE """<s>{{- range .Messages }}{{- if eq .Role "system" }} Система: {{ .Content }}
+
+{{- else if eq .Role "user" }} Пользователь: {{ .Content }}
+
+{{- else if eq .Role "tool" }} Инструмент: {{ .Content }}
+
+{{- else if eq .Role "assistant" }} Ассистент: {{ .Content }}
+
+{{- end }}{{- end }} Ассистент:[SEP]"""
+PARAMETER num_ctx 16384
+PARAMETER stop "<s>"
+PARAMETER stop "</s>"
+PARAMETER stop "[SEP]"
+PARAMETER stop " Пользователь:"
