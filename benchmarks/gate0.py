@@ -33,13 +33,16 @@ from pathlib import Path
 from typing import Any
 
 from gena_optimizer import (
+    CALIBRATED_CYRILLIC_PRESETS,
     COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
     DEFAULT_INSTRUCTIONS,
+    SUMMARY_HEADER_RU,
     CallableModel,
     Compactor,
     Message,
     OpenAICompatibleModel,
+    calibrated_script_counter,
     count_message_tokens,
     script_aware_token_count,
     tiktoken_counter,
@@ -64,6 +67,7 @@ FACTORIAL_LLM_MODES = (
     "en_rel",
     "en_struct_rel",
     "ru_rel",
+    "language_matched_rel",
 )
 CORE_MODES = (
     *QUERY_AGNOSTIC_ZERO_MODES,
@@ -1041,6 +1045,7 @@ def run_gate0_case(
     older_tokens = count_message_tokens(older, counter)
 
     status, reason, error, answer = "not_applicable", "not_applicable", None, ""
+    candidate_summary: str | None = None
     optimized: list[Message] | None = None
     phase = "optimization"
     started = time.perf_counter()
@@ -1065,6 +1070,7 @@ def run_gate0_case(
         else:
             if summarizer is None:
                 raise ValueError(f"mode {mode!r} requires a summarizer model")
+            use_lang_matched = mode == "language_matched_rel"
             if mode.startswith("ru_"):
                 instructions = COMPACT_RU_INSTRUCTIONS
             elif mode.startswith("en_struct_"):
@@ -1087,6 +1093,7 @@ def run_gate0_case(
                 trigger_tokens=1,
                 keep_recent=keep_recent,
                 instructions=instructions,
+                language_matched=use_lang_matched,
                 summary_max_tokens=api_cap,
                 target_summary_tokens=target,
                 min_savings_ratio=min_savings_ratio,
@@ -1094,6 +1101,7 @@ def run_gate0_case(
             )
             comp_res = compactor.run(messages)
             status, reason = comp_res.status, comp_res.reason
+            candidate_summary = comp_res.candidate_summary
             if comp_res.status == "error":
                 error = comp_res.error_type or "CompactionError"
             else:
@@ -1122,8 +1130,11 @@ def run_gate0_case(
     summary_text: str | None = None
     if optimized is not None:
         for msg in optimized:
-            if msg.content.startswith(SUMMARY_HEADER):
-                summary_text = msg.content[len(SUMMARY_HEADER) :]
+            for hdr in (SUMMARY_HEADER, SUMMARY_HEADER_RU):
+                if msg.content.startswith(hdr):
+                    summary_text = msg.content[len(hdr) :]
+                    break
+            if summary_text is not None:
                 break
 
     return {
@@ -1141,6 +1152,7 @@ def run_gate0_case(
         "context_after": after,
         "saved_ratio": ((before - after) / before) if (after is not None and before > 0) else None,
         "summary_text": summary_text,
+        "candidate_summary_text": candidate_summary,
         "answer": answer,
         "scenario_latency_seconds": time.perf_counter() - started,
         "call_records": records,
@@ -1543,6 +1555,11 @@ def main(argv: list[str] | None = None) -> int:
         default="script_aware",
     )
     parser.add_argument(
+        "--counter-preset",
+        choices=tuple(sorted(CALIBRATED_CYRILLIC_PRESETS)),
+        help="Optional calibrated Cyrillic counter preset (overrides --counter=script_aware)",
+    )
+    parser.add_argument(
         "--modes",
         default="core",
         help="Mode preset (zero, core, all) or comma-separated mode list",
@@ -1557,11 +1574,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
 
-    counter: TokenCounter = (
-        tiktoken_counter("o200k_base") if args.counter == "o200k" else script_aware_token_count
-    )
+    if args.counter_preset is not None:
+        counter: TokenCounter = calibrated_script_counter(args.counter_preset)
+    elif args.counter == "o200k":
+        counter = tiktoken_counter("o200k_base")
+    else:
+        counter = script_aware_token_count
     prov_extra = {
-        "counter": args.counter,
+        "counter": args.counter_preset or args.counter,
         "reasoning_effort": args.reasoning_effort,
         "base_url": args.base_url if args.command == "live-ollama" else None,
     }

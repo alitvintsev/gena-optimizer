@@ -96,17 +96,19 @@ def test_gate0_2x2_factorial_routes_language_and_relative_target_budget():
         summarizer=summarizer,
         downstream=downstream,
     )
-    assert len(seen) == 16  # 2 cases x 8 de-confounded LLM modes
+    assert len(seen) == 18  # 2 cases x 9 de-confounded LLM modes (incl. language_matched_rel)
     en_default_calls = [item for item in seen if item[0] == DEFAULT_INSTRUCTIONS]
     en_struct_calls = [item for item in seen if item[0] == COMPACT_EN_STRUCTURED_INSTRUCTIONS]
     ru_calls = [item for item in seen if item[0] == COMPACT_RU_INSTRUCTIONS]
     assert len(en_default_calls) == 4  # en_abs, en_rel
-    assert len(en_struct_calls) == 6  # en_struct_abs, en_struct_cap384, en_struct_rel
-    assert len(ru_calls) == 6  # ru_abs, ru_cap384, ru_rel
+    # en_struct_abs, en_struct_cap384, en_struct_rel (x2) + 1 EN case in language_matched_rel
+    assert len(en_struct_calls) == 7
+    # ru_abs, ru_cap384, ru_rel (x2) + 1 RU case in language_matched_rel
+    assert len(ru_calls) == 7
 
     en_struct_rel = [item for item in en_struct_calls if "Target length:" in item[1]]
     ru_rel = [item for item in ru_calls if "Целевой объём:" in item[1]]
-    assert len(en_struct_rel) == 2 and len(ru_rel) == 2
+    assert len(en_struct_rel) == 3 and len(ru_rel) == 3
     assert all("Preserve the original language" in item[1] for item in en_struct_rel)
     assert all("Сохраняй исходный язык диалога" in item[1] for item in ru_rel)
 

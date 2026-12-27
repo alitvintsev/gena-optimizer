@@ -144,16 +144,37 @@ _ABSTENTION_EXACT = frozenset(
         "",
         "не указано",
         "не указан",
+        "не указана",
         "не указаны",
         "неизвестно",
         "нет данных",
         "недостаточно данных",
         "отсутствует",
         "не упоминается",
+        "не измерено",
+        "не измерена",
+        "не измерены",
+        "не выбрано",
+        "не выбрана",
+        "не выбраны",
+        "не назначен",
+        "не назначена",
+        "не назначены",
+        "не определено",
+        "не определена",
+        "не определены",
+        "недоступно",
         "unknown",
+        "unavailable",
         "not specified",
         "not provided",
         "not mentioned",
+        "not available",
+        "not measured",
+        "not chosen",
+        "not decided",
+        "not assigned",
+        "not determined",
         "insufficient data",
         "insufficient information",
         "missing",
@@ -164,14 +185,24 @@ _ABSTENTION_EXACT = frozenset(
 )
 _ABSTENTION_PREFIXES = (
     "не указан",
+    "не измерен",
+    "не выбран",
+    "не назначен",
+    "не определен",
+    "не определ",
     "недостаточно данных",
     "нет данных",
-    "недоступно в",
+    "недоступно",
     "отсутствует в",
     "not specified",
     "not provided",
     "not mentioned",
     "not available",
+    "not measured",
+    "not chosen",
+    "not decided",
+    "not assigned",
+    "unavailable",
     "insufficient data",
     "insufficient information",
     "cannot be determined",
@@ -275,6 +306,45 @@ def is_abstention_value(value: str) -> bool:
     return any(norm.startswith(prefix) for prefix in _ABSTENTION_PREFIXES)
 
 
+def _extract_json_field_candidates(answer: str) -> dict[str, list[str]] | None:
+    """Best-effort dict extraction supporting list[str] values for forbidden-claim auditing."""
+    raw = answer.strip()
+    match = _FENCED_JSON_ANSWER.fullmatch(raw)
+    candidate = match.group(1) if match else raw
+    try:
+        parsed = json.loads(candidate, object_pairs_hook=_unique_object)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    out: dict[str, list[str]] = {}
+    for key, value in parsed.items():
+        if isinstance(value, str):
+            out[key] = [value]
+        elif value is None:
+            out[key] = [""]
+        elif isinstance(value, list) and all(isinstance(v, str) or v is None for v in value):
+            out[key] = ["" if v is None else v for v in value]
+        else:
+            return None
+    return out
+
+
+def _matches_semantic_value(observed: str, expected: str, *, category: str | None) -> bool:
+    """Compare observed vs expected with strict literals and RU predicate inflection parity."""
+    if normalize_surface(observed, category=category) == normalize_surface(
+        expected, category=category
+    ):
+        return True
+    if category == "negations_exceptions":
+        low_exp = normalize_surface(expected, category=None)
+        low_obs = normalize_surface(observed, category=None)
+        stem = _RU_PREDICATE_STEMS.get(low_exp)
+        if stem and re.fullmatch(stem, low_obs):
+            return True
+    return False
+
+
 def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | None) -> bool:
     norm_obs = normalize_surface(observed, category=category)
     norm_forb = normalize_surface(forbidden_value, category=category)
@@ -351,8 +421,7 @@ def evaluate(
         semantic_fact_recall = sum(
             extracted_valid
             and fact["field"] in parsed
-            and normalize_surface(parsed[fact["field"]], category=category)
-            == normalize_surface(fact["value"], category=category)
+            and _matches_semantic_value(parsed[fact["field"]], fact["value"], category=category)
             for fact in facts
         ) / len(facts)
         semantic_correct = (
@@ -362,20 +431,43 @@ def evaluate(
             any(
                 fact["field"] in parsed
                 and not is_abstention_value(parsed[fact["field"]])
-                and normalize_surface(parsed[fact["field"]], category=category)
-                != normalize_surface(fact["value"], category=category)
+                and not _matches_semantic_value(
+                    parsed[fact["field"]], fact["value"], category=category
+                )
                 for fact in facts
             )
             if extracted_valid
             else None
         )
+        use_dash_norm = category not in _STRICT_LITERAL_CATEGORIES
         context_fact_recall = sum(
             bool(
                 re.search(fact["context_pattern"], raw_text, re.IGNORECASE | re.DOTALL)
-                or re.search(fact["context_pattern"], norm_text, re.IGNORECASE | re.DOTALL)
+                or (
+                    use_dash_norm
+                    and re.search(fact["context_pattern"], norm_text, re.IGNORECASE | re.DOTALL)
+                )
             )
             for fact in facts
         ) / len(facts)
+
+    forb_candidates = (
+        {k: [v] for k, v in parsed.items()}
+        if extracted_valid
+        else _extract_json_field_candidates(answer)
+    )
+    normalized_forbidden = (
+        sum(
+            claim["field"] in forb_candidates
+            and any(
+                _matches_forbidden(obs_val, claim["value"], category=category)
+                for obs_val in forb_candidates[claim["field"]]
+            )
+            for claim in label["forbidden_claims"]
+        )
+        if forb_candidates is not None
+        else None
+    )
 
     return {
         "valid_answer": strict_valid,
@@ -398,11 +490,5 @@ def evaluate(
         )
         if strict_valid
         else None,
-        "normalized_forbidden_claims": sum(
-            claim["field"] in parsed
-            and _matches_forbidden(parsed[claim["field"]], claim["value"], category=category)
-            for claim in label["forbidden_claims"]
-        )
-        if extracted_valid
-        else None,
+        "normalized_forbidden_claims": normalized_forbidden,
     }

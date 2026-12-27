@@ -218,14 +218,15 @@ Outputs include the existing JSONL/CSV, metadata and report plus a development
 after each completed scenario. Use a new output directory for every run;
 existing study checkpoints are rejected to avoid accidental duplicate calls.
 
-## Research Modules (Fertility, Economics, Gate 0)
+## Research Modules (Fertility, Economics, Gate 0, Stage C)
 
-All three modules run offline with zero network calls by default:
+All four modules run offline with zero network calls by default:
 
 ```bash
 python -m benchmarks.economics --format markdown
 python -m benchmarks.fertility --format markdown
 python -m benchmarks.gate0 zero-baselines
+python -m benchmarks.stage_c zero-baselines
 ```
 
 - `benchmarks.economics`: exact analytical `K*` break-even calculator and
@@ -239,6 +240,12 @@ python -m benchmarks.gate0 zero-baselines
 - `benchmarks.gate0`: 30-case stratified RU/EN diagnostic suite (fact positions
   balanced across `start`/`middle`/`late_older`, unique distractors, abstention
   controls) with zero-cost baselines (`sliding_window`, `head_tail`,
-  `observation_masking`, explicit query-aware `bm25_select`) and a `2×2`
-  compaction factorial (`en_abs`, `ru_abs`, `en_rel`, `ru_rel`) supporting local
-  Ollama runs via `python -m benchmarks.gate0 live-ollama --ollama-model ... --limit N`.
+  `observation_masking`, explicit query-aware `bm25_select`) and a de-confounded
+  compaction grid (`en_abs`, `en_struct_abs`, `ru_abs`, `en_struct_cap384`,
+  `ru_cap384`, `en_struct_rel`, `ru_rel`, `language_matched_rel`) supporting
+  local Ollama runs via `python -m benchmarks.gate0 live-ollama --ollama-model ... --limit N`.
+- `benchmarks.stage_c`: 12-session 4k–16k multi-turn rolling benchmark (3
+  sequential rounds, 50% tool-only facts breaking `observation_masking`,
+  cross-turn coreferent updates with same-entity distractors breaking
+  `bm25_select`, bounded sublinear summary targets, and calibrated per-model
+  `--counter-preset`).

@@ -12,6 +12,14 @@
   `COMPACT_RU_INSTRUCTIONS`, `min_savings_ratio` anti-thrashing threshold,
   `preserve_tool_pairs`, `ensure_alternating_roles`, and `"NONE."` verification
   punctuation handling.
+- Add calibrated Cyrillic token counter presets (`CALIBRATED_CYRILLIC_PRESETS`,
+  `calibrated_script_counter`), `language_matched=True` auto-localized compaction
+  (`auto_language_instructions`, `SUMMARY_HEADER_RU`, symmetric RU/EN closings),
+  and `CompactionResult.candidate_summary` to preserve rejected summary text
+  without informative censoring.
+- Add Stage C 4k–16k multi-turn rolling benchmark (`benchmarks.stage_c`) with
+  tool-only facts, cross-turn coreferent updates, bounded sublinear summary
+  targets, and atomic `--resume` checkpointing.
 - Fix `PromptHygiene` edge cases: CRLF fenced JSON minification, URL/path
   preservation in `strip_base64`, non-inflating `dedupe_lines`, and JSON
   lowercase booleans in `json_rows_to_csv`.

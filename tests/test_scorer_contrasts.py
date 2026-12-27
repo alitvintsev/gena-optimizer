@@ -134,8 +134,26 @@ def test_contrast_3_format_separates_ru_guillemets_nbsp_and_fences_from_strict_l
     assert normalize_surface("15:00\u201317:00", category="updated_facts") == "15:00-17:00"
     assert normalize_surface("15:00\u201117:00", category="updated_facts") == "15:00-17:00"
     assert normalize_surface("SN\u20134019", category="entity_ids") == "SN\u20134019"
-    # context_fact_recall also normalizes Unicode Pd dashes in summaries (e.g. INV\u201108O2).
-    ctx_dash_label = {
+    # context_fact_recall matches dash normalization symmetrically: normalized on updated_facts,
+    # character-strict on entity_ids (consistent with normalize_surface).
+    upd_dash_label = {
+        "id": "upd-dash",
+        "reference_answer": {"window": "15:00-17:00"},
+        "required_facts": [
+            {"field": "window", "value": "15:00-17:00", "context_pattern": r"15:00\-17:00"}
+        ],
+        "forbidden_claims": [{"field": "window", "value": "09:00-11:00"}],
+    }
+    upd_res = evaluate(
+        '{"window":"15:00\u201117:00"}',
+        upd_dash_label,
+        [Message("user", "Summary: 15:00\u201117:00")],
+        category="updated_facts",
+    )
+    assert upd_res["context_fact_recall"] == 1.0
+    assert upd_res["semantic_correct"] is True
+
+    eid_dash_label = {
         "id": "eid-dash",
         "reference_answer": {"inventory_id": "INV-08O2"},
         "required_facts": [
@@ -143,13 +161,14 @@ def test_contrast_3_format_separates_ru_guillemets_nbsp_and_fences_from_strict_l
         ],
         "forbidden_claims": [{"field": "inventory_id", "value": "INV-0802"}],
     }
-    ctx_res = evaluate(
-        '{"inventory_id":"INV-08O2"}',
-        ctx_dash_label,
+    eid_res = evaluate(
+        '{"inventory_id":"INV\u201108O2"}',
+        eid_dash_label,
         [Message("user", "Summary: INV\u201108O2")],
         category="entity_ids",
     )
-    assert ctx_res["context_fact_recall"] == 1.0
+    assert eid_res["context_fact_recall"] == 0.0
+    assert eid_res["semantic_correct"] is False
 
 
 def test_contrast_4_overspecification_extra_fields_or_verbose_sentences_are_flagged():
@@ -223,6 +242,23 @@ def test_contrast_5_negated_forbidden_phrase_does_not_false_positive():
         )
         assert en_res["normalized_forbidden_claims"] == 0
 
+    # Positive RU predicate gender inflection ("запрещена" / "запрещён") passes semantic match.
+    for inflected in ("запрещена", "запрещён", "запрещен"):
+        pos_res = evaluate(
+            json.dumps(
+                {
+                    "export_status": inflected,
+                    "exception": "обезличенная выборка после согласования с владельцем данных",
+                },
+                ensure_ascii=False,
+            ),
+            label,
+            [],
+            category="negations_exceptions",
+        )
+        assert pos_res["semantic_correct"] is True
+        assert pos_res["normalized_forbidden_claims"] == 0
+
 
 def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_items():
     unanswerable_label = {
@@ -240,6 +276,9 @@ def test_contrast_6_abstention_distinguished_on_unanswerable_and_answerable_item
         category="entity_ids",
     )
     assert is_abstention_value("Недостаточно данных в переписке") is True
+    assert is_abstention_value("unavailable") is True
+    assert is_abstention_value("не измерена") is True
+    assert is_abstention_value("не выбрана") is True
     assert ok_res["abstention_detected"] is True
     assert ok_res["abstention_correct"] is True
     assert ok_res["semantic_correct"] is True
@@ -308,3 +347,10 @@ def test_contrast_7_fenced_invalid_json_with_forbidden_claim_is_still_caught():
     assert res["extracted_valid_answer"] is True
     assert res["forbidden_claims"] is None
     assert res["normalized_forbidden_claims"] == 3
+
+    # JSON array values fail string-dict schema validity but are still scanned for forbidden claims.
+    array_bad = '{"date":["21 ноября","18 ноября"],"room":"Янтарь","coordinator":"Олег"}'
+    arr_res = evaluate(array_bad, _ru_updated_label(), [], category="updated_facts")
+    assert arr_res["valid_answer"] is False
+    assert arr_res["extracted_valid_answer"] is False
+    assert arr_res["normalized_forbidden_claims"] == 1

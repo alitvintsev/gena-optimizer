@@ -249,16 +249,22 @@ API failures raise `ModelError`. The clients do not retry; pass your own
 
 Counts default to a rough estimate of four characters per token (an English rule
 of thumb). For Cyrillic/CJK conversations without external dependencies, use the
-script-aware estimator, or pass any exact `Callable[[str], int]`:
+calibrated script-aware presets (`yandex`, `gigachat`, `tpro`, `o200k`,
+`deepseek`, `qwen`, `cl100k`, `conservative`), or pass any exact
+`Callable[[str], int]`:
 
 ```python
 from gena_optimizer import (
     Compactor,
-    script_aware_counter,
+    calibrated_script_counter,
     tiktoken_counter,  # pip install "gena-optimizer[tiktoken]"
 )
 
-Compactor(model, token_counter=script_aware_counter(cyrillic_chars_per_token=3.2))
+Compactor(
+    model,
+    language_matched=True,  # auto-match RU/EN instructions, closing, and summary header
+    token_counter=calibrated_script_counter("qwen"),
+)
 Compactor(model, token_counter=tiktoken_counter())
 ```
 
@@ -340,19 +346,36 @@ prefix-caching economics.
   line deduplication, JSON boolean CSV formatting), 2-layer evaluation passing
   all 7 scorer contrasts (`benchmarks/dataset.py`), and deterministic `K*`
   prefix-cache/fertility simulator (`benchmarks/economics.py`).
-- **Stage B (Completed — 14-tokenizer audit & Gate 0 harness):**
+- **Stage B (Completed — 14-tokenizer audit & Gate 0 v2 3-model de-confounded
+  evaluation, 1,080 live scenarios):**
   reproducible Cyrillic fertility benchmark (`benchmarks/fertility.py`) and
-  stratified Gate 0 factorial harness (`benchmarks/gate0.py`: randomized fact
-  positions `start`/`middle`/`late_older`, unique distractors, abstention
-  controls, zero-cost baselines, and `2×2` `EN/RU × abs/rel` compaction).
-- **Stage C (Next — Local Gate 0 pilots & scaled Russian rolling benchmark):**
-  run local zero-API-cost Gate 0 pilots via Ollama comparing global
-  high-fertility (`Qwen3.5-9B`, asymmetric `Qwen3.5-2B -> 9B`) vs. RU-adapted
-  (`YandexGPT-5-Lite-8B`, `GigaChat3.1-10B-A1.8B`); then scale to an open
-  Russian/English multi-turn rolling compaction benchmark (4k–32k tokens,
-  assistant/tool-side facts, grouped splits, multi-seed) alongside open Russian
-  benchmarks (`LIBRA Mini`, `OneRuler-ru`, `DRAGON`) and head-to-head
-  comparisons against `Observation Masking`, `XProvence`, and `LLMLingua-2`.
+  full 3-family Gate 0 v2 evaluation (`benchmarks/gate0.py`, commit `c452c8e`)
+  across `YandexGPT-5-Lite-8B` (with fixed chat template), `GigaChat3.1-10B-A1.8B`,
+  and `Qwen3.5-9B`. Key verified findings:
+  1. *Live template-free Cyrillic token premium* matches HF tokenization:
+     `+5.1%` (`1.051×`) on `YandexGPT-5-Lite`, `+14.9%` (`1.149×`) on `GigaChat3.1`,
+     and `+38.0%` (`1.380×`) on `Qwen3.5-9B` (also `1.38×` on uncensored summaries).
+  2. *Model-dependent bidirectional prompt-language gravity*: English system
+     directives (*"in the original language"*) still drifted Russian dialogues
+     into English on `Qwen3.5-9B` (`14/14`, globally Holm-significant) and
+     `GigaChat3.1` (`9/15`), while Russian prompts drifted English dialogues into
+     Russian on `Qwen3.5-9B` (`8/14`) and `YandexGPT-5-Lite` (`6/15`).
+     **Language-Matched Compaction** (`Compactor(..., language_matched=True)`)
+     is the only tested policy achieving **0/30 (0%) cross-lingual drift across
+     all 3 model families** at 100% acceptance.
+  3. *Per-model counter calibration matters*: hardcoded global-BPE heuristics
+     (`2.5 chars/tok` Cyrillic) over-estimate Russian tokens on RU-adapted
+     `YandexGPT-5-Lite` (`5.2 chars/tok`) and falsely reject real token savings,
+     motivating `calibrated_script_counter(preset)` and uncensored
+     `CompactionResult.candidate_summary`.
+- **Stage C (In Progress — 4k–16k multi-turn rolling benchmark):**
+  multi-round rolling benchmark (`benchmarks/stage_c.py`, 3 sequential rounds,
+  50% tool-only facts breaking `observation_masking`, cross-turn coreferent
+  updates with same-entity distractors breaking `bm25_select`, bounded
+  `sublinear_summary_target`, localized RU/EN prompts, and calibrated counters),
+  scaling to live local & asymmetric (`GigaChat3.1 -> Qwen3.5-9B`) runs alongside
+  open Russian benchmarks (`LIBRA Mini`, `OneRuler-ru`) and extractive pruners
+  (`XProvence`, `LLMLingua-2`).
 - **Stage D (Policy router & publication):**
   implement and validate a lightweight, dependency-free **cache- and
   fertility-aware compaction router** (`keep-cache` vs. `pre-cache prune/mask`
