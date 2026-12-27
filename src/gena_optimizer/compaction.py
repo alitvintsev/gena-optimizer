@@ -85,9 +85,21 @@ incorrectly. Use one bullet point per item, quoting exact values.
 If nothing is missing or wrong, reply with exactly: NONE"""
 
 SUMMARY_HEADER = "[Summary of the earlier conversation]\n\n"
+SUMMARY_HEADER_RU = "[Сводка предыдущего диалога]\n\n"
 _DEFAULT_ROLE_ACK = "Understood. I will use the earlier conversation summary."
+_DEFAULT_ROLE_ACK_RU = "Понял. Использую сводку предыдущего диалога."
 
 _CompactionStatus = Literal["not_triggered", "accepted", "rejected", "error"]
+
+
+def auto_language_instructions(messages: Iterable[MessageLike]) -> str:
+    """Select RU or EN structured compaction instructions matching the transcript script."""
+    combined = "\n".join(m.content for m in as_messages(messages) if m.role != "system")
+    return (
+        COMPACT_RU_INSTRUCTIONS
+        if _is_cyrillic_dominant(combined)
+        else COMPACT_EN_STRUCTURED_INSTRUCTIONS
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +107,8 @@ class CompactionResult:
     """Per-call compaction diagnostics; sizes use the configured local counter.
 
     Messages are the optimized history, or the original on rejection/error.
+    ``candidate_summary`` records the generated summary text even when rejected
+    (``not_smaller`` / ``below_min_savings``) to prevent informative censoring.
     ``error_type`` records only an exception's class name, never its message.
     No provider usage or model-quality guarantee is inferred from local sizes.
     """
@@ -105,6 +119,7 @@ class CompactionResult:
     status: _CompactionStatus
     reason: str
     error_type: str | None = None
+    candidate_summary: str | None = None
 
     @property
     def tokens_saved(self) -> int:
@@ -142,6 +157,7 @@ class Compactor(Optimizer):
         trigger_tokens: int = 100_000,
         keep_recent: int = 6,
         instructions: str = DEFAULT_INSTRUCTIONS,
+        language_matched: bool = False,
         summary_max_tokens: int = 4096,
         target_summary_tokens: int | None = None,
         min_savings_ratio: float = 0.0,
@@ -164,6 +180,7 @@ class Compactor(Optimizer):
         self.trigger_tokens = trigger_tokens
         self.keep_recent = keep_recent
         self.instructions = instructions
+        self.language_matched = language_matched
         self.summary_max_tokens = summary_max_tokens
         self.target_summary_tokens = target_summary_tokens
         self.min_savings_ratio = min_savings_ratio
@@ -189,7 +206,10 @@ class Compactor(Optimizer):
         before = self._tokens(messages)
 
         def unchanged(
-            status: _CompactionStatus, reason: str, error: Exception | None = None
+            status: _CompactionStatus,
+            reason: str,
+            error: Exception | None = None,
+            candidate_summary: str | None = None,
         ) -> CompactionResult:
             return CompactionResult(
                 messages,
@@ -198,6 +218,7 @@ class Compactor(Optimizer):
                 status,
                 reason,
                 type(error).__name__ if error is not None else None,
+                candidate_summary=candidate_summary,
             )
 
         if before <= self.trigger_tokens:
@@ -214,8 +235,13 @@ class Compactor(Optimizer):
             return unchanged("not_triggered", "nothing_to_summarize")
         older, recent = dialogue[:split], dialogue[split:]
 
+        effective_instructions = (
+            auto_language_instructions(older) if self.language_matched else self.instructions
+        )
+        use_ru_frame = self.language_matched and _is_cyrillic_dominant(effective_instructions)
+
         try:
-            text = self.summarize(older)
+            text = self.summarize(older, instructions=effective_instructions)
         except TruncatedResponseError as exc:
             return unchanged("rejected", "truncated_response", exc)
         except (ModelError, CompactionError) as exc:
@@ -223,22 +249,33 @@ class Compactor(Optimizer):
                 raise
             reason = "model_error" if isinstance(exc, ModelError) else "compaction_error"
             return unchanged("error", reason, exc)
-        summary_turns = [Message("user", SUMMARY_HEADER + text)]
+        header = SUMMARY_HEADER_RU if use_ru_frame else SUMMARY_HEADER
+        ack = _DEFAULT_ROLE_ACK_RU if use_ru_frame else _DEFAULT_ROLE_ACK
+        summary_turns = [Message("user", header + text)]
         if self.ensure_alternating_roles and recent and recent[0].role == "user":
-            summary_turns.append(Message("assistant", _DEFAULT_ROLE_ACK))
+            summary_turns.append(Message("assistant", ack))
         compacted = [*system, *summary_turns, *recent]
         after = self._tokens(compacted)
         if after >= before:
-            return unchanged("rejected", "not_smaller")
+            return unchanged("rejected", "not_smaller", candidate_summary=text)
         if self.min_savings_ratio > 0.0 and (before - after) / before < self.min_savings_ratio:
-            return unchanged("rejected", "below_min_savings")
-        return CompactionResult(compacted, before, after, "accepted", "smaller")
+            return unchanged("rejected", "below_min_savings", candidate_summary=text)
+        return CompactionResult(
+            compacted, before, after, "accepted", "smaller", candidate_summary=text
+        )
 
-    def summarize(self, messages: list[Message]) -> str:
+    def summarize(self, messages: list[Message], *, instructions: str | None = None) -> str:
         """Return a summary, propagating errors including explicit truncation."""
         transcript = _render_transcript(messages)
-        closing = _build_closing(self.instructions, self.target_summary_tokens)
-        summary = self._ask(self.instructions, f"{transcript}\n\n{closing}")
+        active_instructions = (
+            instructions
+            if instructions is not None
+            else (
+                auto_language_instructions(messages) if self.language_matched else self.instructions
+            )
+        )
+        closing = _build_closing(active_instructions, self.target_summary_tokens)
+        summary = self._ask(active_instructions, f"{transcript}\n\n{closing}")
         if not summary:
             raise CompactionError("the model returned an empty summary")
         if self.verify:
@@ -288,8 +325,7 @@ def _build_closing(instructions: str, target_summary_tokens: int | None) -> str:
     return (
         f"Target length: stay within about {target_summary_tokens} tokens and "
         f"finish cleanly without truncation. {preserve_lang}"
-        "exact values, identifiers, negations/exceptions, and latest updates "
-        "before background discussion.\n\n"
+        "exact numbers, units, identifiers, negations/exceptions, and latest updates.\n\n"
         "Write the summary now."
     )
 

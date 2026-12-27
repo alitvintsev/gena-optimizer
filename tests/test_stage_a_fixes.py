@@ -11,13 +11,18 @@ from benchmarks.run import configuration, run_case, summarize
 from benchmarks.study import select_variant
 
 from gena_optimizer import (
+    CALIBRATED_CYRILLIC_PRESETS,
+    COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
+    SUMMARY_HEADER_RU,
     CallableModel,
     Compactor,
     Message,
     ModelError,
     TruncatedResponseError,
     approximate_token_count,
+    auto_language_instructions,
+    calibrated_script_counter,
     dedupe_lines,
     json_rows_to_csv,
     minify_json,
@@ -38,6 +43,11 @@ def test_script_aware_token_count_accounts_for_cyrillic_and_cjk_fertility():
     assert script_aware_token_count(ru) > approximate_token_count(ru)
     custom = script_aware_counter(cyrillic_chars_per_token=2.0)
     assert custom(ru) == 50
+    # Calibrated presets distinguish RU-adapted (Yandex 5.2 c/t) from global (Qwen 3.2 c/t).
+    assert set(CALIBRATED_CYRILLIC_PRESETS) >= {"yandex", "gigachat", "qwen", "conservative"}
+    assert calibrated_script_counter("yandex")(ru) < calibrated_script_counter("qwen")(ru)
+    with pytest.raises(ValueError, match="unknown counter preset"):
+        calibrated_script_counter("nonexistent")
     with pytest.raises(ValueError, match="positive"):
         script_aware_token_count("hi", cyrillic_chars_per_token=0)
 
@@ -91,8 +101,48 @@ def test_compactor_min_savings_ratio_prevents_one_token_thrashing():
     assert res.status == "rejected"
     assert res.reason == "below_min_savings"
     assert res.messages == messages
+    # Candidate summary is preserved on rejection to prevent informative censoring.
+    assert res.candidate_summary == "z" * 150
     with pytest.raises(ValueError, match="min_savings_ratio"):
         Compactor(model, min_savings_ratio=1.0)
+
+
+def test_compactor_language_matched_routes_ru_and_en_with_localized_headers():
+    seen = []
+
+    def complete(messages, max_tokens):
+        seen.append((messages[0].content, messages[1].content))
+        return "Summary."
+
+    ru_msgs = [
+        Message("user", "Техническая спецификация узла Вектор. " * 15),
+        Message("assistant", "Принято, сохраняю данные. " * 10),
+        Message("user", "Вопрос"),
+    ]
+    en_msgs = [
+        Message("user", "Technical specification for unit Vector. " * 15),
+        Message("assistant", "Recorded specification values. " * 10),
+        Message("user", "Question"),
+    ]
+    assert auto_language_instructions(ru_msgs) == COMPACT_RU_INSTRUCTIONS
+    assert auto_language_instructions(en_msgs) == COMPACT_EN_STRUCTURED_INSTRUCTIONS
+
+    comp = Compactor(
+        CallableModel(complete),
+        trigger_tokens=1,
+        keep_recent=1,
+        language_matched=True,
+        target_summary_tokens=120,
+        token_counter=len,
+    )
+    ru_res = comp.run(ru_msgs)
+    en_res = comp.run(en_msgs)
+    assert ru_res.status == "accepted" and ru_res.messages[0].content.startswith(SUMMARY_HEADER_RU)
+    assert en_res.status == "accepted" and not en_res.messages[0].content.startswith(
+        SUMMARY_HEADER_RU
+    )
+    assert seen[0][0] == COMPACT_RU_INSTRUCTIONS and "Целевой объём:" in seen[0][1]
+    assert seen[1][0] == COMPACT_EN_STRUCTURED_INSTRUCTIONS and "Target length:" in seen[1][1]
 
 
 def test_compactor_target_summary_tokens_and_ru_instructions():

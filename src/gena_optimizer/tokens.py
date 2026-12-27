@@ -18,6 +18,20 @@ _CYRILLIC_CHARS_PER_TOKEN = 2.5
 _CJK_CHARS_PER_TOKEN = 1.5
 _TOKENS_PER_MESSAGE = 4  # rough cost of role and message framing
 
+# Empirically calibrated (latin_chars_per_token, cyrillic_chars_per_token) presets from the
+# 14-tokenizer fertility audit. Prevents global-BPE heuristics (2.5 chars/tok) from over-counting
+# RU-adapted tokenizers (e.g. YandexGPT 5.2 chars/tok, GigaChat/T-Pro 4.8 chars/tok).
+CALIBRATED_CYRILLIC_PRESETS: dict[str, tuple[float, float]] = {
+    "conservative": (4.0, 2.5),
+    "yandex": (5.3, 5.2),
+    "gigachat": (5.3, 4.8),
+    "tpro": (5.4, 4.8),
+    "o200k": (5.6, 4.1),
+    "deepseek": (5.5, 3.6),
+    "qwen": (5.5, 3.2),
+    "cl100k": (5.6, 2.3),
+}
+
 
 def _is_cyrillic(char: str) -> bool:
     code = ord(char)
@@ -84,6 +98,23 @@ def script_aware_counter(
         latin_chars_per_token=latin_chars_per_token,
         cyrillic_chars_per_token=cyrillic_chars_per_token,
         cjk_chars_per_token=cjk_chars_per_token,
+    )
+
+
+def calibrated_script_counter(preset: str = "conservative") -> TokenCounter:
+    """Return a script-aware counter calibrated for a specific tokenizer family.
+
+    Valid presets: ``conservative``, ``yandex``, ``gigachat``, ``tpro``, ``o200k``,
+    ``deepseek``, ``qwen``, ``cl100k``.
+    """
+    key = preset.strip().lower()
+    if key not in CALIBRATED_CYRILLIC_PRESETS:
+        valid = ", ".join(sorted(CALIBRATED_CYRILLIC_PRESETS))
+        raise ValueError(f"unknown counter preset {preset!r}; valid presets: {valid}")
+    latin_cpt, cyrillic_cpt = CALIBRATED_CYRILLIC_PRESETS[key]
+    return script_aware_counter(
+        latin_chars_per_token=latin_cpt,
+        cyrillic_chars_per_token=cyrillic_cpt,
     )
 
 
