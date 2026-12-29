@@ -1,0 +1,118 @@
+# Research Master Plan 2027 (`gena-optimizer`)
+
+> **Living document (vetted by 3-stage Full LLM Council + `research-rigor-playbook`).**
+> Updated at every Decision Gate. Every phase enforces strict Git commit provenance,
+> zero dev→test leakage, deterministic Python statistics, and full-cost accounting.
+
+**Status as of 2026-12-30:** Stage A & Stage B (`Gate 0 v2`, 1,080 live scenarios, `c452c8e`) **DONE**; Stage C v2 (`d6ddb3c`) **PAUSED** at 45/108 rows after Council forensic audit uncovered 6 code/scorer bugs, `1.65×–1.93×` log-token undercounting, and Ollama cross-mode KV-cache leakage. Next active step: **Phase 0 (blocking harness fixes)**.
+
+---
+
+## 1. One-Page Research Passport (Single Unified RQ)
+
+- **Primary Research Question (method-free):**
+  *How do cross-lingual tokenizer fertility variance (`2.25×` on Cyrillic vs `5.8%` on English), bidirectional prompt-language gravity, and structured tool noise interact during multi-turn stateful context compaction (RU vs EN)—producing hidden failure modes (counter-induced informative censoring, truncation cascades, language drift, coreferent state/rule loss, and cross-lingual prefix-cache break-even shifts `K*`)—and what minimal calibrated protocol reliably eliminates this cross-lingual degradation?*
+- **Contribution Type:** Empirical Diagnosis + Minimal Calibrated Protocol + Reproducible RU/EN Multi-Turn Benchmark & Evaluation Harness.
+- **Unoccupied Niche (verified against 2025–2026 literature):**
+  All major agentic compaction and prefix-caching studies of 2025–2026 (`The Complexity Trap` arXiv:2508.21433, `ACON` arXiv:2510.00615, `Scaling Paradox` arXiv:2602.09789, `CAPC` arXiv:2607.15516, `KEEP-Bench` arXiv:2610.26827, `ARCBench` arXiv:2611.03223, `Context Has a Price` arXiv:2611.22238, `PORTAL` arXiv:2612.19499, `EMNLP 2026 Survey` 2026.emnlp-main.2396) are **100% English-only**. Conversely, multilingual/Russian benchmarks (`XProvence` arXiv:2601.18886, `LIBRA` CODI 2025, `OneRuler` arXiv:2503.01996, `Li et al.` AAAI 2026 arXiv:2511.09984) do not study stateful rolling compaction, counter censoring, or cross-lingual `K*` shifts.
+- **Target Venue & Hard Deadlines:**
+  - **Primary:** **CODI & CRAC 2027** (ACL 2027 Workshop, Kyoto) — submission deadline **2027-04-25 (AoE)** (notification 2027-05-22; workshop 2027-08-18/19). Direct scope match: multi-turn context management, coreference/entity tracking, discourse-aware summarization/QA, multilingual evaluation, applied use cases.
+  - **Secondary / Backup:** **GEM 2027** (ACL 2027 Workshop, Kyoto; expected April 2027 — either Main Track if human-eval validation leads, or **Non-Archival Extended Abstract**).
+  - **Out of Scope for Spring 2027:** EMNLP 2027 ARR deadline is **2027-04-05** (20 days *earlier* than CODI–CRAC) and is removed from the primary spring path to prevent scope dilution.
+- **Explicit Scope Cuts (keep in repo/Appendix, cut from main paper narrative):**
+  `PromptHygiene` (`minify_json`/`strip_base64`/etc.), `verify=True`, `benchmarks/rolling.py`, `benchmarks/study.py`, bespoke ML policy router, domain-specific "Nominal-Log Hygiene" (circular benchmarking risk), `XProvence` (redundant with query-time `qwen3-embedding`), local `ministral-3:14b` (swap/OOM cliff on 18 GB RAM), and single-turn book tasks (`OneRuler`, `LongBench`, `LIBRA` books).
+
+---
+
+## 2. Completed & Verified Baseline Assets
+
+- [x] **Stage A (Core Safety, 2-Layer Scorer, `K*` Simulator):** zero-dep library (`src/gena_optimizer/`), `TruncatedResponseError`, `Compactor.run()`, `candidate_summary`, `calibrated_script_counter`, `language_matched=True`, 2-layer scorer passing 7 contrasts, analytical `K*` simulator (`benchmarks/economics.py`), 263/263 unit tests, `ruff`/`mypy` clean.
+- [x] **Stage B (14-Tokenizer Audit & Gate 0 v2 — `c452c8e`, 1,080/1,080 live scenarios, Fast Gate `CONDITIONAL GO`):**
+  - 14-tokenizer audit: `5.8%` EN band vs `2.25×` RU spread (`2.31`–`5.20 chars/tok`).
+  - Live template-free 10-turn RU/EN token premium: `YandexGPT-5-Lite` `+5.1%`, `GigaChat3.1` `+14.9%`, `Qwen3.5-9B` `+38.0%` (`1.38×` on uncensored summaries).
+  - Bidirectional prompt-language gravity (`Qwen3.5` `14/14 vs 0/14`, `p_holm_global(24)=0.0029`; `GigaChat3.1` `9/15 vs 0/15`, `p_holm_model(8)=0.0312`; reverse `EN→RU` on `Qwen3.5` `8/14` and `YandexGPT` `6/15`). `Language-Matched Compaction` achieves `0/30` (0%) drift across all 3 families at 100% acceptance.
+  - Forensic proof of counter-induced informative censoring: `2.5 chars/tok` Cyrillic heuristic falsely rejected 4/4 real token-saving Russian summaries on `YandexGPT-5-Lite` (`est/real = 1.72–1.94`).
+- [x] **Stage C v2 Preflight (`d6ddb3c`):** 16k Ollama aliases (`gigachat31-10b-16k`, `yandexgpt-5-lite-8b-16k`, `qwen35-9b-16k`) verified with `real_prompt_tok = 6.9k–8.8k` and `ok=True` on Probe A/B/C.
+
+---
+
+## 3. Execution Roadmap & Decision Gates (2026-12-30 → 2027-04-25)
+
+### Phase 0: Blocking Harness, Scorer & Cache-Isolation Fixes (2026-12-30 – 2027-01-05)
+*Zero new GPU hours until all items pass unit tests (`pytest`, `ruff`, `mypy`) and clean commit is tagged.*
+
+- [ ] **P0.1 Scorer & aggregator fixes (`benchmarks/dataset.py`, `benchmarks/stage_c.py`):**
+  - Normalize `\u202f` (NNBSP) and `\u00a0` (NBSP) in `context_fact_recall` (fixes false `0.0` observed in `11/29` live GigaChat summaries).
+  - Restore RU/EN symmetry in `_matches_forbidden` (add English predicate matching `(?<!\bnot )\ballowed\b`) and guard `negations_exceptions` `context_pattern` with negative lookbehind `(?<!\bне )(?<!\bnot )` (so `"не запрещено"` never scores `1.0`).
+  - Align `final_ctx_recall_ans` to Intent-to-Treat (`0.0` on error) while reporting `completed_ctx_recall_ans` + `n_completed` separately.
+  - Add round-level `round_acc_ctx` / `round_acc_sem` + `n_acc` (alongside `all_compactions_accepted`).
+  - Stop coercing `None -> 0` in `superseded_forbidden_total` / `unsupported_value_error_count`; split `answerable` vs `unanswerable` forbidden accounting and add `unparseable_prose_count`.
+  - Add `context_unassigned_recall` for `unanswerable` items to separate genuine null-state retention from amnesic `Abst=100%`.
+  - Gate `final_probe` `bm25_select` by `trigger_tokens`; check `ContextTruncatedByServer` (`ptok >= num_ctx - 64`) on **every** `summary` and `downstream` call (including `gold_intro == 3`).
+- [ ] **P0.2 Exact token counting & 4-class heuristic (`src/gena_optimizer/tokens.py`, `benchmarks/stage_c.py`):**
+  - Add 4th character class `symbol_digit_chars_per_token` (~`2.0`) in `script_aware_token_count` to eliminate the `1.65×–1.93×` undercount on JSON/telemetry logs; validate `est/actual ∈ [0.90, 1.15]` across all 3 models.
+  - Support exact HF tokenizer counters as default for Stage C/D core runs (keeping heuristics as an explicit ablation!).
+- [ ] **P0.3 KV-cache isolation & 2-pass execution (`benchmarks/stage_c.py`, `benchmarks/economics.py`):**
+  - Enforce strict KV-cache isolation between `(session, mode)` (eliminate `99.97%` cross-mode cache leak and FP16 non-determinism between `ru_rel` and `language_matched_rel`); skip redundant `ru_rel` on RU when identical to `language_matched_rel`.
+  - Implement mathematically equivalent **2-pass mode** (Pass 1: batch compaction → unload summarizer → Pass 2: batch downstream answers) to eliminate VRAM/SSD thrashing on 18 GB RAM for asymmetric pairs and embedding baselines.
+  - Add `summarizer_fertility_multiplier` to `economics.py:simulate_session` and first-turn write-cost savings to `pre_cache_pruning=True`.
+
+### Phase 1: Diagnostic Dev Run, Crowding-Out De-Confound & Frontier Sanity Check (2027-01-06 – 2027-01-22)
+*Freeze current `Stage C v2` (`n=24`) strictly as **Dev / Diagnostic Suite** (never report as final held-out test).*
+
+- [ ] **P1.1 De-confound preflight (`n=12 = 6 RU + 6 EN`, 3 local 16k models):**
+  Compare `original`, `qwen3-embedding:4b` (query-time dense retrieval, matched token budget), `en_struct_rel`, `language_matched_rel` (exact token budget), and **`language_matched_salience_prompt_only`** (1–2 sentence salience directive prioritizing specifications/IDs/rules/updates over nominal telemetry—zero new code), plus a mini-control with matched-length prose noise and randomized fact positions.
+- [ ] **P1.2 Frontier / Large-Model Scale Control (`~$1–$2` total API or free Colab/Kaggle `Qwen-32B`):**
+  Run `DeepSeek-V3` (671B) + `GPT-4o-mini` on Gate 0 v2 (4 core modes) and Stage C Dev `n=12` (4 core modes) to test whether drift, fertility truncation, and rolling state loss persist beyond Q4 ≤10B local models.
+- [ ] **P1.3 Early Scorer Calibration Pilot (`n=20` stratified RU/EN summaries & answers):**
+  Check for systematic morphology/exception blind spots before scaling Phase 2.
+- [ ] **DECISION GATE 1 (2027-01-20 – 2027-01-25) — Hard Lock:**
+  1. Lock **one primary venue** (**CODI & CRAC 2027**, 2027-04-25) and **one unified RQ** (either *Cross-Lingual Interaction `Language × Fertility × Rolling Depth`* or *Diagnostic Protocol* if GEM CFP fits better).
+  2. Decide whether **Stage D** is needed beyond calibrated `prompt-only + exact tokenizer`:
+     - If `prompt-only + exact tokenizer` restores dense/frontier recall → focus on **minimal calibrated protocol + cross-lingual interaction analysis** (skip complex Stage D!).
+     - If dense + frontier still fail under rolling updates/noise → design **one** minimal domain-agnostic method (e.g., *Language-Matched Anchored State-Delta* or *Extractive-then-Abstractive*) with mandatory `same-content` ablation.
+
+### Phase 2: Held-Out OOD Evaluation, Real Multi-Turn Benchmarks & `K*` Probe (2027-01-26 – 2027-02-22)
+
+- [ ] **P2.1 Out-of-Template Held-Out Suite (`Stage C-eval`, `N = 60 = 30 RU + 30 EN`, pre-registered `m ≤ 6` → `88.6%` McNemar power at `+30 pp`):**
+  - Generated **after** Git-freezing Phase 1/Stage D prompts & code (`0%` development exposure).
+  - Zero overlap in noise templates/domains (support tickets, financial ledgers, code-review diffs, legal/compliance logs), randomized in-round fact position, **≥25–30% adversarial `signal-inside-telemetry`** cases (measures false-positive over-pruning), `≥8` R1-intro sessions/lang (valid R1→R3 survival curve), `≥10` `cross_turn_update`/lang (valid CODI–CRAC discourse power).
+  - Run **4–5 core modes** (saving ~50% GPU hours vs 9-mode grid) across local 16k models + frontier model(s).
+- [ ] **P2.2 Clean Two-Tier Baseline Matrix (no oracle/protocol mixing):**
+  - *Online query-agnostic:* `Sliding Window`, `Observation Masking` (arXiv:2508.21433), `JetBrains Hybrid (Mask + Summary)`, `LLMLingua-2 (XLM-R)` (arXiv:2403.12968), `Factory-style Anchored Summary`, `CAPC-style` (arXiv:2607.15516), `en_struct_rel`, `language_matched_rel` (+ minimal Stage D with `same-content` control if activated at Gate 1) + **1 asymmetric pair** via 2-pass execution.
+  - *Query-time retrieval upper bound (reported in separate table block):* `BM25`, `qwen3-embedding:4b` dense retrieval.
+- [ ] **P2.3 External Open Multi-Turn Validation (zero fake single-turn chunking):**
+  1. **`RUMBA` (`ai-forever/RUMBA`, arXiv:2607.21447):** aligned RU + EN multi-session memory benchmark (`N = 60–80` questions/lang across `UpdatingInfo`, `StaticUser`, `DeleteInfo`, `Abstention`); validate its LLM-as-a-Judge in Phase 3 human eval.
+  2. **`WildChat-1M` (RU & EN long-tail dialogues `≥8` turns, `N = 60–80`/lang):** strictly **label-free** external metrics (real-world fertility, counter censoring rate, `RU↔EN` drift, truncation, `RealSav`).
+- [ ] **P2.4 Isolated Trajectory Economics Probe (`K = 1, 2, 5, 10, 20, 40`):**
+  Cold-flushed isolated runs subtracting fixed `DEVSYSTEM` floor to measure true cache invalidation vs reuse and cross-lingual `K*` shift (RU vs EN), mapped onto verified API pricing in `benchmarks/economics.py` (directly positioned against arXiv:2607.15516 & arXiv:2611.22238).
+- [ ] **DECISION GATE 2 (2027-02-20 – 2027-02-24):**
+  Run **Full LLM Council** on complete cross-benchmark tables (`Stage B` + `Stage C-eval` + `RUMBA` + `WildChat-1M` + `K* Probe`); lock all claim boundaries and narrow any unsupported generalizations.
+
+### Phase 3: Blind Dual Human Validation, Error Taxonomy & Result Freeze (2027-02-25 – 2027-03-22)
+
+- [ ] **P3.1 Blind Dual Human Validation (`N = 120` stratified):**
+  - `60` summaries + `60` answers (`50/50` RU/EN, balanced `~50/50` pass/fail, oversampling `negations_exceptions`, `cross_turn_update`, `unanswerable`, plus a `RUMBA` judge calibration slice).
+  - 2 independent annotators (at least 1 external colleague not involved in scorer coding), blind to model/mode/automated verdict; codebook frozen on 15 Gate 0 calibration items.
+  - Report **Krippendorff's α** (target `≥ 0.80`) + **Gwet's AC1** + separate **FP/FN rates with 95% Wilson CIs** + full disagreement taxonomy.
+- [ ] **P3.2 Discourse & Coreference Error Analysis (for CODI–CRAC):**
+  Paired `gains / losses / unchanged / invalid` breakdown with concrete RU/EN failure traces (coreferent override drops, rolling echo, amnesic abstention, over-pruning).
+- [ ] **DECISION GATE 3 (2027-03-22) — Hard Freeze:**
+  Zero new models or benchmarks after March 22. One single script rebuilds every paper table and figure directly from frozen `results.jsonl` artifacts (zero manual copy-paste).
+
+### Phase 4: Paper Writing, Deep Audit & Submission (2027-03-23 – 2027-04-25)
+
+- [ ] **2027-03-23 – 2027-04-05:** Draft 8-page ACL paper (1-page Introduction: problem → stakes → gap → insight; Fig. 1 scannable in 5 minutes; Related Work grounding all 2024–2026 citations; Hardware & Aggregate Compute table).
+- [ ] **2027-04-06 – 2027-04-14:** Run 8-agent **`Tough Reviewer Deep Audit`** → targeted fixes + 4-color `Revision-Diff` → **Zero-Tolerance Anonymity Audit** (0 personal paths, usernames, git remotes, or XMP leaks across PDF and companion repo).
+- [ ] **2027-04-15 – 2027-04-18:** Mandatory **`Readability & Presentation Gate + Rigor Guard`** (eliminate "tax-form prose", verify chart scales, verify 0 lost rigor red lines and 100% table sync).
+- [ ] **2027-04-19 – 2027-04-23:** External human colleague sanity check on core claims (respecting the `Wei et al., 2026` LLM-critic floor).
+- [ ] **2027-04-25 (AoE):** Submit to **CODI & CRAC 2027** (and optionally a Non-Archival Extended Abstract to **GEM 2027**).
+
+---
+
+## 4. Mandatory Related Work Anchor List (Verified Live, 2023–2026)
+
+- **Prefix Caching & Context Economics:** Yang et al. (2026, `arXiv:2611.22238`, *Context Has a Price*); Song (2026, `arXiv:2607.15516`, *CAPC*); Qi et al. (2026, `arXiv:2612.19499`, *PORTAL*).
+- **Agent Context Compaction & Failure Modes:** Lindenbauer et al. (2025, `arXiv:2508.21433`, *The Complexity Trap*); Kang et al. (2025, `arXiv:2510.00615`, *ACON*); Guo et al. (2026, `arXiv:2602.09789`, *Scaling Paradox*); Man et al. (2026, `arXiv:2610.26827`, *KEEP-Bench*); Zha et al. (2026, `arXiv:2611.03223`, *ARCBench*); Wang et al. (EMNLP 2026, `2026.emnlp-main.2396`, *Context Compression Survey*).
+- **Multilingual Tokenization, Drift & Pruning:** Petrov et al. (2023, `arXiv:2305.15425`); Ahia et al. (2023, `arXiv:2305.13707`); Marchisio et al. (EMNLP 2024, `arXiv:2406.20052`); Pan et al. (ACL 2024, `arXiv:2403.12968`, *LLMLingua-2*); Li et al. (AAAI 2026, `arXiv:2511.09984`, *Language Drift in Multilingual RAG*); Zhang et al. (2025, `arXiv:2512.02841`, *Cross-Lingual Prompt Steerability*); Mohamed et al. (2026, `arXiv:2601.18886`, *XProvence*).
+- **Multi-Turn & Russian Long-Context Benchmarks:** `RUMBA` (`arXiv:2607.21447`, `ai-forever/RUMBA`); `LongMemEval` (`arXiv:2410.10813`); `Multi-IF` (`arXiv:2410.15553`); `LIBRA` (CODI 2025, `arXiv:2408.02439`); `Laban et al.` (`arXiv:2505.06120`, *LLMs Get Lost in Multi-Turn Conversation*); `WildChat` (`arXiv:2405.01470`).

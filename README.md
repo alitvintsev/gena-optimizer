@@ -338,6 +338,10 @@ prefix-caching economics.
 
 ### Roadmap
 
+For the full Council-vetted 2027 execution plan, Decision Gates, blocking checklists,
+and target venue schedule (**CODI & CRAC 2027**, April 25, 2027), see
+[RESEARCH_PLAN.md](RESEARCH_PLAN.md).
+
 - **Stage A (Completed — Core safety, 2-layer scorer, K* simulator):**
   explicit `TruncatedResponseError` fallback and `Compactor.run()` diagnostics,
   `script_aware_token_count`, `target_summary_tokens`, `COMPACT_RU_INSTRUCTIONS`,
