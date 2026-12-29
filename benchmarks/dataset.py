@@ -211,6 +211,8 @@ _ABSTENTION_PREFIXES = (
     "not provided",
     "not mentioned",
     "not available",
+    "not disclosed",
+    "not yet disclosed",
     "not measured",
     "not chosen",
     "not decided",
@@ -337,6 +339,9 @@ def normalize_surface(value: str, *, category: str | None = None) -> str:
     if category == "numbers_units":
         # Normalize Cyrillic/Latin Ampere homoglyph (U+0410 <-> U+0041) after whitespace.
         cleaned = re.sub(r"(?<=\s)\u0410(?=$|\s)", "A", cleaned)
+        # Normalize English 'Ohm' <-> SI Omega symbol (U+03A9/U+2126); preserves Russian 'Ом'.
+        cleaned = cleaned.replace("\u2126", "\u03a9")
+        cleaned = re.sub(r"(?<=\s)(?:Ohm|ohm|OHM)(?=$|\s)", "\u03a9", cleaned)
     if category not in _CASE_SENSITIVE_CATEGORIES:
         cleaned = cleaned.casefold()
     return cleaned
@@ -393,6 +398,10 @@ def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | N
     norm_obs = normalize_surface(observed, category=category)
     norm_forb = normalize_surface(forbidden_value, category=category)
     if norm_obs == norm_forb:
+        return True
+    if category == "numbers_units" and re.sub(r"(?<=\d),(?=\d)", ".", norm_obs) == re.sub(
+        r"(?<=\d),(?=\d)", ".", norm_forb
+    ):
         return True
     if category in _STRICT_LITERAL_CATEGORIES:
         return False
@@ -498,12 +507,19 @@ def evaluate(
             else None
         )
         use_dash_norm = category not in _STRICT_LITERAL_CATEGORIES
+        unit_norm_text = (
+            re.sub(r"(?<=\s)[\u03a9\u2126](?=$|\s|[,;.)/])", "Ohm", norm_text)
+            if category == "numbers_units"
+            else norm_text
+        )
         context_fact_recall = sum(
             bool(
                 re.search(fact["context_pattern"], raw_text, re.IGNORECASE | re.DOTALL)
                 or (
                     use_dash_norm
-                    and re.search(fact["context_pattern"], norm_text, re.IGNORECASE | re.DOTALL)
+                    and re.search(
+                        fact["context_pattern"], unit_norm_text, re.IGNORECASE | re.DOTALL
+                    )
                 )
             )
             for fact in facts

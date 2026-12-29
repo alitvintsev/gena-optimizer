@@ -494,3 +494,64 @@ def test_phase0_unassigned_context_recall_and_raw_text_forbidden():
     )
     assert prose_bad_neg["normalized_forbidden_claims"] is None
     assert prose_bad_neg["raw_text_forbidden_claims"] == 1
+
+
+def test_p1_2_scorer_calibration_ohm_symbol_decimal_forbidden_and_not_disclosed():
+    # 1. SI Ohm symbol (Ω / Ω) matches EN 'Ohm' in Layer 2 & context_fact_recall,
+    # while Layer 1 exact stays False and Russian 'Ом' does not match 'Ω'.
+    en_ohm_label = {
+        "id": "ohm-en",
+        "reference_answer": {"resistance": "8.75 Ohm"},
+        "required_facts": [
+            {"field": "resistance", "value": "8.75 Ohm", "context_pattern": r"8\.75\ Ohm"}
+        ],
+        "forbidden_claims": [{"field": "resistance", "value": "14.10 Ohm"}],
+    }
+    res_omega = evaluate(
+        '{"resistance": "8.75 Ω"}',
+        en_ohm_label,
+        [Message("user", "Summary: 8.75 Ω / 60.2 Hz.")],
+        category="numbers_units",
+    )
+    assert res_omega["correct"] is False
+    assert res_omega["semantic_correct"] is True
+    assert res_omega["context_fact_recall"] == 1.0
+
+    # RU 'Ом' does NOT forgive English/SI symbol drift ('Ω').
+    ru_ohm_label = {
+        "id": "ohm-ru",
+        "reference_answer": {"resistance": "12,40 Ом"},
+        "required_facts": [
+            {"field": "resistance", "value": "12,40 Ом", "context_pattern": r"12,40\ Ом"}
+        ],
+        "forbidden_claims": [{"field": "resistance", "value": "18,20 Ом"}],
+    }
+    res_ru_drift = evaluate(
+        '{"resistance": "12,40 Ω"}',
+        ru_ohm_label,
+        [Message("user", "Summary: 12,40 Ω")],
+        category="numbers_units",
+    )
+    assert res_ru_drift["semantic_correct"] is False
+    assert res_ru_drift["context_fact_recall"] == 0.0
+
+    # 2. Forbidden sibling value is caught even when decimal comma drifts to dot,
+    # while required facts still require the Russian decimal comma.
+    res_forb_dot = evaluate(
+        '{"resistance": "18.20 Ом"}',
+        ru_ohm_label,
+        [],
+        category="numbers_units",
+    )
+    assert res_forb_dot["normalized_forbidden_claims"] == 1
+    res_req_dot = evaluate(
+        '{"resistance": "12.40 Ом"}',
+        ru_ohm_label,
+        [],
+        category="numbers_units",
+    )
+    assert res_req_dot["semantic_correct"] is False
+
+    # 3. 'not disclosed' is recognized as abstention.
+    assert is_abstention_value("not disclosed") is True
+    assert is_abstention_value("not yet disclosed") is True
