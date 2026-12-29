@@ -453,6 +453,36 @@ def test_phase0_negation_context_guard_bm25_trigger_and_server_num_ctx():
     )
     assert sum_row["error"] == "ContextTruncatedByServer"
 
+    # 4. Template silently dropping role='tool' turns (ptok grows but <65% of raw_tokens).
+    drop_tr = _CeilingTransport(1000)
+
+    def _drop_tool_complete(messages, max_tokens):
+        drop_tr.prompt_tokens += 450
+        drop_tr.usage = {
+            "input_tokens": drop_tr.prompt_tokens,
+            "output_tokens": 16,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+        }
+        return "{}"
+
+    full_sessions, full_labels = build_stage_c_suite(noise_blocks_per_round=14)
+    drop_row = run_stage_c_session(
+        full_sessions[0],
+        full_labels[full_sessions[0]["id"]],
+        "original",
+        summarizer=None,
+        downstream=MeteredModel(
+            CallableModel(_drop_tool_complete),
+            name="mock-tool-drop",
+            counter=counter,
+            transport=drop_tr,  # type: ignore[arg-type]
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+    assert drop_row["error"] == "ToolMessagesDroppedByTemplate"
+
 
 def test_phase0_itt_vs_completed_round_acc_and_separated_forbidden():
     sessions, labels = build_stage_c_suite(noise_blocks_per_round=14)

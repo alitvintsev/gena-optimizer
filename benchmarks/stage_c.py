@@ -2153,12 +2153,24 @@ def answer_stage_c_session(
                             error = "ContextTruncatedByServer"
                         elif mode == "original" and rec.get("usage") is not None:
                             ptok = int(rec["usage"]["input_tokens"])
+                            raw_tok_r = int(pr["raw_tokens"])
+                            has_tool = any(m.role == "tool" for m in round_probe)
                             if (
                                 prev_orig_prompt_tokens is not None
-                                and (int(pr["raw_tokens"]) - prev_raw_tokens) >= 900
+                                and (raw_tok_r - prev_raw_tokens) >= 900
                                 and (ptok - prev_orig_prompt_tokens) < 200
                             ):
                                 error = "ContextTruncatedByServer"
+                            elif (
+                                has_tool
+                                and raw_tok_r >= 3500
+                                and ptok < int(0.65 * raw_tok_r)
+                                and (
+                                    prev_orig_prompt_tokens is not None
+                                    or r_idx == len(prepared["prepared_rounds"])
+                                )
+                            ):
+                                error = "ToolMessagesDroppedByTemplate"
                             prev_orig_prompt_tokens = ptok
                 round_scored = evaluate(
                     round_answer, label, round_probe, category=session["category"]
