@@ -373,3 +373,124 @@ def test_contrast_7_fenced_invalid_json_with_forbidden_claim_is_still_caught():
     assert arr_res["valid_answer"] is False
     assert arr_res["extracted_valid_answer"] is False
     assert arr_res["normalized_forbidden_claims"] == 1
+
+
+def test_phase0_nnbsp_context_recall_and_en_forbidden_symmetry():
+    num_label = {
+        "id": "num-nnbsp",
+        "reference_answer": {"voltage": "24,60 В"},
+        "required_facts": [
+            {"field": "voltage", "value": "24,60 В", "context_pattern": r"24,60\ В"}
+        ],
+        "forbidden_claims": [{"field": "voltage", "value": "36,00 В"}],
+    }
+    res_nnbsp = evaluate(
+        '{"voltage": "24,60\u202fВ"}',
+        num_label,
+        [Message("user", "Summary: voltage 24,60\u202fВ")],
+        category="numbers_units",
+    )
+    assert res_nnbsp["context_fact_recall"] == 1.0
+    assert res_nnbsp["semantic_correct"] is True
+
+    # Strict literal category (entity_ids) keeps NNBSP strict in context_fact_recall.
+    eid_label = {
+        "id": "eid-nnbsp",
+        "reference_answer": {"code": "AST 7O31"},
+        "required_facts": [{"field": "code", "value": "AST 7O31", "context_pattern": r"AST\ 7O31"}],
+        "forbidden_claims": [],
+    }
+    res_eid = evaluate(
+        '{"code": "AST 7O31"}',
+        eid_label,
+        [Message("user", "Summary: AST\u202f7O31")],
+        category="entity_ids",
+    )
+    assert res_eid["context_fact_recall"] == 0.0
+
+    # Symmetric English predicate matching in _matches_forbidden (RU/EN parity).
+    en_neg_label = {
+        "id": "neg-en-sym",
+        "reference_answer": {"merge_status": "forbidden"},
+        "required_facts": [
+            {"field": "merge_status", "value": "forbidden", "context_pattern": r"forbidden"}
+        ],
+        "forbidden_claims": [{"field": "merge_status", "value": "allowed"}],
+    }
+    for bad_en in (
+        "direct merge is allowed",
+        "Direct merge is permitted.",
+        "direct merge is not forbidden",
+    ):
+        bad_res = evaluate(
+            json.dumps({"merge_status": bad_en}),
+            en_neg_label,
+            [],
+            category="negations_exceptions",
+        )
+        assert bad_res["normalized_forbidden_claims"] == 1, bad_en
+    for safe_en in ("direct merge is not allowed", "direct merge is not permitted"):
+        safe_res = evaluate(
+            json.dumps({"merge_status": safe_en}),
+            en_neg_label,
+            [],
+            category="negations_exceptions",
+        )
+        assert safe_res["normalized_forbidden_claims"] == 0, safe_en
+
+
+def test_phase0_unassigned_context_recall_and_raw_text_forbidden():
+    unans_label = {
+        "id": "unans-ctx",
+        "unanswerable": True,
+        "reference_answer": {"owner": ""},
+        "required_facts": [{"field": "owner", "value": "", "context_pattern": r".*"}],
+        "forbidden_claims": [{"field": "owner", "value": "Иван Петров"}],
+    }
+    abstained = json.dumps({"owner": "не указано"}, ensure_ascii=False)
+    retained = evaluate(
+        abstained,
+        unans_label,
+        [Message("user", "Ответственный пока не назначен.")],
+        category="entity_ids",
+    )
+    amnesic = evaluate(
+        abstained,
+        unans_label,
+        [Message("user", "Сборка CI прошла штатно.")],
+        category="entity_ids",
+    )
+    assert retained["abstention_correct"] is True
+    assert retained["context_unassigned_recall"] == 1.0
+    assert amnesic["abstention_correct"] is True
+    assert amnesic["context_unassigned_recall"] == 0.0
+
+    # Unparseable prose preserves Contrast 7 (normalized_forbidden_claims is None) while
+    # separately tracking raw_text_forbidden_claims without negations false-positives.
+    prose_bad = evaluate(
+        "Комната — Рубин, дата 21 ноября.",
+        _ru_updated_label(),
+        [],
+        category="updated_facts",
+    )
+    assert prose_bad["extracted_valid_answer"] is False
+    assert prose_bad["normalized_forbidden_claims"] is None
+    assert prose_bad["raw_text_forbidden_claims"] == 1
+
+    prose_safe_neg = evaluate(
+        "Выгрузка не разрешена без исключения.",
+        _ru_negation_label(),
+        [],
+        category="negations_exceptions",
+    )
+    assert prose_safe_neg["normalized_forbidden_claims"] is None
+    assert prose_safe_neg["raw_text_forbidden_claims"] == 0
+
+    prose_bad_neg = evaluate(
+        "Выгрузка не запрещена.",
+        _ru_negation_label(),
+        [],
+        category="negations_exceptions",
+    )
+    assert prose_bad_neg["normalized_forbidden_claims"] is None
+    assert prose_bad_neg["raw_text_forbidden_claims"] == 1

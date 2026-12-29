@@ -50,6 +50,26 @@ def test_script_aware_token_count_accounts_for_cyrillic_and_cjk_fertility():
         calibrated_script_counter("nonexistent")
     with pytest.raises(ValueError, match="positive"):
         script_aware_token_count("hi", cyrillic_chars_per_token=0)
+    with pytest.raises(ValueError, match="positive"):
+        script_aware_token_count("hi", symbol_digit_chars_per_token=0)
+
+
+def test_four_class_script_counter_fixes_structured_telemetry_undercount():
+    telemetry = (
+        "[KAFKA_LAG entity=Спектр ts=2026-11-11T09:25:00Z] "
+        '{"partitions":12,"max_lag":28,"p99_ms":6.3,"cache_hit":0.985}'
+    )
+    three_class = script_aware_token_count(telemetry)
+    four_class = script_aware_token_count(telemetry, symbol_digit_chars_per_token=1.0)
+    assert four_class > three_class * 1.4
+
+    giga_4c = calibrated_script_counter("gigachat")
+    giga_3c = calibrated_script_counter("gigachat", symbol_digit_chars_per_token=None)
+    assert giga_4c(telemetry) > giga_3c(telemetry) * 1.5
+
+    # Pure Russian prose stays nearly unchanged between 3-class and 4-class presets.
+    prose = "Технический регламент обновления сервиса утверждён без изменений."
+    assert 1.0 <= giga_4c(prose) / giga_3c(prose) <= 1.15
 
 
 def test_minify_json_handles_crlf_fenced_blocks():

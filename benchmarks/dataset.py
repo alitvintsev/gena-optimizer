@@ -232,6 +232,23 @@ _RU_PREDICATE_STEMS: dict[str, str] = {
     "готово": r"готов(?:о|а|ы)?",  # noqa: RUF001
     "ожидает": r"ожида(?:ет|ют|ние)",
 }
+_EN_PREDICATE_STEMS: dict[str, str] = {
+    "allowed": r"allow(?:ed|s|ing)?",
+    "permitted": r"permitt(?:ed|ing)|permits?",
+    "forbidden": r"forbidd(?:en|ing)|forbids?",
+    "prohibited": r"prohibit(?:ed|s|ing)?",
+}
+_UNASSIGNED_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"не\s+(?:назначен\w*|измерен\w*|выбран\w*|указан\w*|определ[её]н\w*|называл\w*)"
+    r"|отсутству\w*"
+    r"|not\s+(?:yet\s+)?(?:assigned|measured|chosen|decided|specified|provided|determined)"
+    r"|have\s+not\s+(?:yet\s+)?been\s+(?:assigned|measured|chosen|decided)"
+    r"|neither\s+[^.\n]{1,60}\s+has\s+been\s+(?:chosen|decided|assigned)"
+    r"|unavailable"
+    r")",
+    re.IGNORECASE,
+)
 _POLARITY_NEGATED_EQUIV: dict[str, tuple[str, ...]] = {
     "разрешено": (r"\bне\s+запрещ[её]н(?:о|а|ы)?\b", r"(?<!\bне )\bдопускается\b"),  # noqa: RUF001
     "allowed": (r"\bnot\s+forbidden\b", r"(?<!\bnot )\bpermitted\b"),
@@ -381,7 +398,7 @@ def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | N
         return False
     low_obs = normalize_surface(observed, category=None)
     low_forb = normalize_surface(forbidden_value, category=None)
-    stem = _RU_PREDICATE_STEMS.get(low_forb)
+    stem = _RU_PREDICATE_STEMS.get(low_forb) or _EN_PREDICATE_STEMS.get(low_forb)
     if stem and re.search(rf"(?<!\bне )(?<!\bnot )\b{stem}\b", low_obs):  # noqa: RUF001
         return True
     return any(re.search(pattern, low_obs) for pattern in _POLARITY_NEGATED_EQUIV.get(low_forb, ()))
@@ -408,7 +425,7 @@ def evaluate(
     facts = label["required_facts"]
     unanswerable = bool(label.get("unanswerable", False))
     raw_text = "\n".join(message.content for message in context)
-    norm_text = _normalize_dashes(raw_text)
+    norm_text = _normalize_dashes(raw_text.replace("\u00a0", " ").replace("\u202f", " "))
 
     strict_parsed = parsed if strict_valid else {}
     extra_fields = len(set(parsed) - set(reference)) if extracted_valid else 0
@@ -440,7 +457,21 @@ def evaluate(
             else None
         )
         context_fact_recall: float | None = None
+        unassigned_pat = label.get("unassigned_context_pattern")
+        # Exclude system instructions and the trailing evaluation question when checking
+        # whether the compressed dialogue history retained the unassigned-state notice.
+        non_sys = [m for m in context if m.role != "system"]
+        hist_msgs = non_sys[:-1] if len(non_sys) > 1 and non_sys[-1].role == "user" else non_sys
+        hist_text = _normalize_dashes(
+            "\n".join(m.content for m in hist_msgs).replace("\u00a0", " ").replace("\u202f", " ")
+        )
+        if isinstance(unassigned_pat, str) and unassigned_pat:
+            has_unassigned = bool(re.search(unassigned_pat, hist_text, re.IGNORECASE | re.DOTALL))
+        else:
+            has_unassigned = bool(_UNASSIGNED_CONTEXT_RE.search(hist_text))
+        context_unassigned_recall: float | None = 1.0 if has_unassigned else 0.0
     else:
+        context_unassigned_recall = None
         abstention_detected = extracted_valid and any(
             fact["field"] in parsed and is_abstention_value(parsed[fact["field"]]) for fact in facts
         )
@@ -496,6 +527,28 @@ def evaluate(
         else None
     )
 
+    raw_text_forbidden: int | None = None
+    if forb_candidates is None and answer.strip():
+        norm_ans = normalize_surface(answer, category=category)
+        raw_text_forbidden = 0
+        for claim in label["forbidden_claims"]:
+            low_forb = normalize_surface(claim["value"], category=None)
+            is_predicate = (
+                low_forb in _RU_PREDICATE_STEMS
+                or low_forb in _EN_PREDICATE_STEMS
+                or low_forb in _POLARITY_NEGATED_EQUIV
+            )
+            if is_predicate:
+                hit = _matches_forbidden(answer, claim["value"], category=category)
+            else:
+                norm_val = normalize_surface(claim["value"], category=category)
+                hit = bool(
+                    (norm_val and norm_val in norm_ans)
+                    or _matches_forbidden(answer, claim["value"], category=category)
+                )
+            if hit:
+                raw_text_forbidden += 1
+
     return {
         "valid_answer": strict_valid,
         "extracted_valid_answer": extracted_valid,
@@ -507,6 +560,7 @@ def evaluate(
         / len(facts),
         "semantic_fact_recall": semantic_fact_recall,
         "context_fact_recall": context_fact_recall,
+        "context_unassigned_recall": context_unassigned_recall,
         "extra_fields": extra_fields,
         "abstention_detected": abstention_detected,
         "abstention_correct": abstention_correct,
@@ -518,4 +572,5 @@ def evaluate(
         if strict_valid
         else None,
         "normalized_forbidden_claims": normalized_forbidden,
+        "raw_text_forbidden_claims": raw_text_forbidden,
     }

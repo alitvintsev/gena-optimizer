@@ -1,4 +1,5 @@
 """Offline unit tests for Stage C v2 4k-16k multi-turn rolling benchmark (24 sessions)."""
+# ruff: noqa: RUF001 -- intentional Cyrillic test fixtures
 
 from __future__ import annotations
 
@@ -6,11 +7,15 @@ import json
 from collections import Counter
 
 import pytest
+from benchmarks.dataset import evaluate
 from benchmarks.gate0 import build_gate0_suite
 from benchmarks.metering import MeteredModel
 from benchmarks.stage_c import (
+    COMPACT_EN_SALIENCE_INSTRUCTIONS,
+    COMPACT_RU_SALIENCE_INSTRUCTIONS,
     STAGE_C_ALL_MODES,
     STAGE_C_ZERO_MODES,
+    _default_context_pattern,
     _select_stage_c_stratified,
     build_stage_c_suite,
     main,
@@ -25,6 +30,7 @@ from gena_optimizer import (
     COMPACT_RU_INSTRUCTIONS,
     CallableModel,
     CompactionError,
+    Message,
     calibrated_script_counter,
 )
 
@@ -135,8 +141,11 @@ def test_stage_c_zero_baselines_break_observation_masking_head_tail_and_bm25():
     by_ml = res["summary"]["by_mode_language"]
     for lang in ("ru", "en"):
         assert by_ml[f"original/{lang}"]["final_ctx_recall_ans"] == pytest.approx(1.0)
+        assert by_ml[f"original/{lang}"]["context_unassigned_recall"] == pytest.approx(1.0)
         assert by_ml[f"sliding_window/{lang}"]["final_ctx_recall_ans"] == pytest.approx(0.0)
+        assert by_ml[f"sliding_window/{lang}"]["context_unassigned_recall"] == pytest.approx(0.0)
         assert by_ml[f"head_tail/{lang}"]["tool_only_ctx_recall"] == pytest.approx(1 / 3)
+        assert by_ml[f"head_tail/{lang}"]["context_unassigned_recall"] == pytest.approx(1 / 3)
         assert by_ml[f"head_tail/{lang}"]["cross_turn_ctx_recall"] == pytest.approx(0.0)
         assert by_ml[f"observation_masking/{lang}"]["tool_only_ctx_recall"] == pytest.approx(0.0)
         assert by_ml[f"observation_masking/{lang}"]["cross_turn_ctx_recall"] == pytest.approx(1.0)
@@ -300,3 +309,334 @@ def test_stage_c_stratified_limit_language_routing_resume_and_meta_guard(tmp_pat
     with pytest.raises(SystemExit) as exc:
         main(["live-ollama", "--ollama-model", "qwen3.5:9b"])
     assert exc.value.code == 2
+
+
+def test_phase0_negation_context_guard_bm25_trigger_and_server_num_ctx():
+    # 1. Polarity guard in _default_context_pattern rejects inverted negations in summaries.
+    ru_pat = _default_context_pattern("merge_status", "запрещено", category="negations_exceptions")
+    en_pat = _default_context_pattern("merge_status", "forbidden", category="negations_exceptions")
+    ru_lbl = {
+        "id": "neg-ru",
+        "reference_answer": {"merge_status": "запрещено"},
+        "required_facts": [
+            {"field": "merge_status", "value": "запрещено", "context_pattern": ru_pat}
+        ],
+        "forbidden_claims": [{"field": "merge_status", "value": "разрешено"}],
+    }
+    en_lbl = {
+        "id": "neg-en",
+        "reference_answer": {"merge_status": "forbidden"},
+        "required_facts": [
+            {"field": "merge_status", "value": "forbidden", "context_pattern": en_pat}
+        ],
+        "forbidden_claims": [{"field": "merge_status", "value": "allowed"}],
+    }
+    assert (
+        evaluate(
+            '{"merge_status": "запрещено"}',
+            ru_lbl,
+            [Message("user", "прямое слияние не запрещено")],
+            category="negations_exceptions",
+        )["context_fact_recall"]
+        == 0.0
+    )
+    assert (
+        evaluate(
+            '{"merge_status": "запрещено"}',
+            ru_lbl,
+            [Message("user", "прямое слияние запрещено")],
+            category="negations_exceptions",
+        )["context_fact_recall"]
+        == 1.0
+    )
+    assert (
+        evaluate(
+            '{"merge_status": "forbidden"}',
+            en_lbl,
+            [Message("user", "direct merge is not forbidden")],
+            category="negations_exceptions",
+        )["context_fact_recall"]
+        == 0.0
+    )
+    assert (
+        evaluate(
+            '{"merge_status": "forbidden"}',
+            en_lbl,
+            [Message("user", "direct merge is forbidden")],
+            category="negations_exceptions",
+        )["context_fact_recall"]
+        == 1.0
+    )
+
+    # 2. bm25_select respects trigger_tokens on short histories (including final_probe).
+    sessions, labels = build_stage_c_suite(noise_blocks_per_round=1)
+    sess = sessions[0]
+    counter = calibrated_script_counter("qwen")
+    bm25_row = run_stage_c_session(
+        sess,
+        labels[sess["id"]],
+        "bm25_select",
+        summarizer=None,
+        downstream=None,
+        counter=counter,
+        trigger_tokens=100_000,
+    )
+    assert bm25_row["raw_final_tokens"] == bm25_row["rolling_final_tokens"]
+    assert bm25_row["local_saved_ratio"] == pytest.approx(0.0)
+    assert all(t["compaction_status"] == "not_triggered" for t in bm25_row["round_traces"])
+
+    # 3. server_num_ctx ceiling catches truncation on both summarizer and R3-only downstream calls.
+    class _CeilingTransport:
+        def __init__(self, prompt_tokens: int) -> None:
+            self.prompt_tokens = prompt_tokens
+            self.usage: dict[str, int] | None = None
+            self.response_metadata: dict[str, object] = {}
+
+    r3_sess = next(s for s in sessions if s["gold_intro_round"] == 3 and not s["unanswerable"])
+    ceil_tr = _CeilingTransport(4060)
+
+    def _ceil_complete(messages, max_tokens):
+        ceil_tr.usage = {
+            "input_tokens": ceil_tr.prompt_tokens,
+            "output_tokens": 16,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+        }
+        return "{}"
+
+    r3_down = MeteredModel(
+        CallableModel(_ceil_complete),
+        name="mock-4k-r3",
+        counter=counter,
+        transport=ceil_tr,  # type: ignore[arg-type]
+        stages=("downstream",),
+    )
+    r3_row = run_stage_c_session(
+        r3_sess,
+        labels[r3_sess["id"]],
+        "original",
+        summarizer=None,
+        downstream=r3_down,
+        counter=counter,
+        server_num_ctx=4096,
+    )
+    assert r3_row["error"] == "ContextTruncatedByServer"
+
+    sum_ceil_tr = _CeilingTransport(4080)
+
+    def _sum_ceil_complete(messages, max_tokens):
+        sum_ceil_tr.usage = {
+            "input_tokens": sum_ceil_tr.prompt_tokens,
+            "output_tokens": 20,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+        }
+        return "Short summary."
+
+    sum_ceil = MeteredModel(
+        CallableModel(_sum_ceil_complete),
+        name="mock-4k-sum",
+        counter=counter,
+        transport=sum_ceil_tr,  # type: ignore[arg-type]
+        stages=("summary",),
+    )
+    sum_row = run_stage_c_session(
+        sess,
+        labels[sess["id"]],
+        "language_matched_rel",
+        summarizer=sum_ceil,
+        downstream=None,
+        counter=counter,
+        trigger_tokens=100,
+        server_num_ctx=4096,
+    )
+    assert sum_row["error"] == "ContextTruncatedByServer"
+
+
+def test_phase0_itt_vs_completed_round_acc_and_separated_forbidden():
+    sessions, labels = build_stage_c_suite(noise_blocks_per_round=14)
+    ans1 = next(s for s in sessions if s["id"] == "stagec-ru-tool-num-r1")
+    ans2 = next(s for s in sessions if s["id"] == "stagec-ru-tool-eid-r1")
+    ans3 = next(s for s in sessions if s["id"] == "stagec-ru-tool-policy-r2")
+    unans = next(s for s in sessions if s["id"] == "stagec-ru-unans-r1")
+    counter = calibrated_script_counter("yandex")
+
+    ok_sum = MeteredModel(
+        CallableModel(lambda m, n: "Спектр: 24,60 В, 12,40 Ом, 50,5 Гц."),
+        name="ok-sum",
+        counter=counter,
+        stages=("summary",),
+    )
+    ok_down = MeteredModel(
+        CallableModel(
+            lambda m, n: '{"voltage": "24,60 В", "resistance": "12,40 Ом", "frequency": "50,5 Гц"}'
+        ),
+        name="ok-down",
+        counter=counter,
+        stages=("downstream",),
+    )
+    row_ok = run_stage_c_session(
+        ans1,
+        labels[ans1["id"]],
+        "language_matched_rel",
+        summarizer=ok_sum,
+        downstream=ok_down,
+        counter=counter,
+    )
+    row_err = run_stage_c_session(
+        ans2,
+        labels[ans2["id"]],
+        "language_matched_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: (_ for _ in ()).throw(CompactionError("boom"))),
+            name="err-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=ok_down,
+        counter=counter,
+    )
+    row_prose = run_stage_c_session(
+        ans3,
+        labels[ans3["id"]],
+        "language_matched_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: "Краткая сводка без фактов."),
+            name="p-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "Слияние разрешено без ограничений."),
+            name="p-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+    row_unans = run_stage_c_session(
+        unans,
+        labels[unans["id"]],
+        "language_matched_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: "Сборка CI прошла штатно."),
+            name="u-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: '{"reviewer": "Сергей Волков", "po_number": "PO-991"}'),
+            name="u-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+
+    agg = summarize_stage_c([row_ok, row_err, row_prose, row_unans])["by_mode_language"][
+        "language_matched_rel/ru"
+    ]
+    # Strict ITT averages over all 3 answerable rows (1.0 + 0.0 + 0.0) / 3 = 1/3,
+    # whereas completed_ctx_recall_ans averages over the 2 completed rows (1.0 + 0.0) / 2 = 0.5.
+    assert agg["n_completed_ans"] == 2
+    assert agg["final_ctx_recall_ans"] == pytest.approx(1 / 3)
+    assert agg["completed_ctx_recall_ans"] == pytest.approx(0.5)
+    # Round-level accepted metrics: row_ok has 3 accepted post-intro rounds (all 1.0),
+    # row_prose has 2 post-intro rounds (R2, R3, both 0.0) -> 3/5 = 0.6.
+    assert agg["n_acc_rounds"] == 5
+    assert agg["round_acc_ctx"] == pytest.approx(3 / 5)
+    assert agg["round_acc_sem"] == pytest.approx(3 / 5)
+    # Forbidden counts stay strictly separated: answerable parsed (0), unanswerable parsed (2),
+    # and unparseable prose raw_text_forbidden (1) with unparseable_prose_count == 1.
+    assert agg["ans_forbidden_total"] == 0
+    assert agg["unans_forbidden_total"] == 2
+    assert agg["unparseable_prose_count"] == 1
+    assert agg["raw_text_forbidden_total"] == 1
+    # Unanswerable summary dropped the unassigned note -> context_unassigned_recall == 0.0.
+    assert agg["context_unassigned_recall"] == pytest.approx(0.0)
+
+
+def test_phase0_two_pass_equivalence_kv_isolation_and_salience_mode():
+    counter = calibrated_script_counter("yandex")
+    modes = ("original", "language_matched_rel", "language_matched_salience_rel")
+
+    seen_sys_1p: list[str] = []
+    res_1p = run_stage_c(
+        modes=modes,
+        limit=2,
+        noise_blocks_per_round=14,
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: seen_sys_1p.append(m[0].content) or "Short summary."),
+            name="sum-m",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"),
+            name="down-m",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+        counter_preset="yandex",
+        two_pass=False,
+    )
+    assert COMPACT_RU_SALIENCE_INSTRUCTIONS in seen_sys_1p
+    assert COMPACT_EN_SALIENCE_INSTRUCTIONS in seen_sys_1p
+
+    events: list[str] = []
+    res_2p = run_stage_c(
+        modes=modes,
+        limit=2,
+        noise_blocks_per_round=14,
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: events.append("sum") or "Short summary."),
+            name="sum-m",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: events.append("down") or "{}"),
+            name="down-m",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+        counter_preset="yandex",
+        cache_flush=lambda: events.append("flush_sum"),
+        pass2_cache_flush=lambda: events.append("flush_down"),
+        two_pass=True,
+        unload_summarizer=lambda: events.append("unload"),
+    )
+
+    # Exact metric equivalence between 1-pass and 2-pass across every mode/language cell.
+    for key, stats_1p in res_1p["summary"]["by_mode_language"].items():
+        stats_2p = res_2p["summary"]["by_mode_language"][key]
+        for field in (
+            "n",
+            "errors",
+            "final_ctx_recall_ans",
+            "completed_ctx_recall_ans",
+            "round_acc_ctx",
+            "final_sem_acc_ans",
+            "compactions_triggered",
+            "compactions_accepted",
+            "local_saved_ratio",
+        ):
+            assert stats_2p[field] == stats_1p[field], f"mismatch on {key}.{field}"
+
+    # Strict 2-pass isolation: Pass 1 ONLY uses flush_sum & sum, then unload once,
+    # then Pass 2 ONLY uses flush_down & down (zero cross-pass model thrashing).
+    assert events.count("unload") == 1
+    unload_idx = events.index("unload")
+    pass1_events = events[:unload_idx]
+    pass2_events = events[unload_idx + 1 :]
+    assert "down" not in pass1_events
+    assert "flush_down" not in pass1_events
+    assert "sum" not in pass2_events
+    assert "flush_sum" not in pass2_events
+    # 2 sessions x 2 LLM modes = 4 Pass 1 flushes; 2 sessions x 3 total modes = 6 Pass 2 flushes.
+    assert pass1_events.count("flush_sum") == 4
+    assert pass2_events.count("flush_down") == 6
+    assert res_2p["provenance"]["settings"]["kv_cache_isolated"] is True
+    assert res_2p["provenance"]["settings"]["two_pass"] is True

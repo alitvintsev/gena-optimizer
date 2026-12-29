@@ -4,7 +4,7 @@
 > Updated at every Decision Gate. Every phase enforces strict Git commit provenance,
 > zero dev→test leakage, deterministic Python statistics, and full-cost accounting.
 
-**Status as of 2026-12-30:** Stage A & Stage B (`Gate 0 v2`, 1,080 live scenarios, `c452c8e`) **DONE**; Stage C v2 (`d6ddb3c`) **PAUSED** at 45/108 rows after Council forensic audit uncovered 6 code/scorer bugs, `1.65×–1.93×` log-token undercounting, and Ollama cross-mode KV-cache leakage. Next active step: **Phase 0 (blocking harness fixes)**.
+**Status as of 2026-12-30:** Stage A & Stage B (`Gate 0 v2`, 1,080 live scenarios, `c452c8e`) **DONE**; **Phase 0 (blocking harness, scorer, 4-class/HF counter, KV-cache isolation & 2-pass fixes) DONE** (`270/270 pytest`, `ruff`/`mypy` 0 errors). Next active step: **Phase 1 — P1.1 Local De-Confound Preflight (`$0` local-first)**.
 
 ---
 
@@ -38,34 +38,34 @@
 
 ## 3. Execution Roadmap & Decision Gates (2026-12-30 → 2027-04-25)
 
-### Phase 0: Blocking Harness, Scorer & Cache-Isolation Fixes (2026-12-30 – 2027-01-05)
+### Phase 0: Blocking Harness, Scorer & Cache-Isolation Fixes (2026-12-30 – 2027-01-05) — DONE
 *Zero new GPU hours until all items pass unit tests (`pytest`, `ruff`, `mypy`) and clean commit is tagged.*
 
-- [ ] **P0.1 Scorer & aggregator fixes (`benchmarks/dataset.py`, `benchmarks/stage_c.py`):**
+- [x] **P0.1 Scorer & aggregator fixes (`benchmarks/dataset.py`, `benchmarks/stage_c.py`):**
   - Normalize `\u202f` (NNBSP) and `\u00a0` (NBSP) in `context_fact_recall` (fixes false `0.0` observed in `11/29` live GigaChat summaries).
   - Restore RU/EN symmetry in `_matches_forbidden` (add English predicate matching `(?<!\bnot )\ballowed\b`) and guard `negations_exceptions` `context_pattern` with negative lookbehind `(?<!\bне )(?<!\bnot )` (so `"не запрещено"` never scores `1.0`).
-  - Align `final_ctx_recall_ans` to Intent-to-Treat (`0.0` on error) while reporting `completed_ctx_recall_ans` + `n_completed` separately.
-  - Add round-level `round_acc_ctx` / `round_acc_sem` + `n_acc` (alongside `all_compactions_accepted`).
-  - Stop coercing `None -> 0` in `superseded_forbidden_total` / `unsupported_value_error_count`; split `answerable` vs `unanswerable` forbidden accounting and add `unparseable_prose_count`.
-  - Add `context_unassigned_recall` for `unanswerable` items to separate genuine null-state retention from amnesic `Abst=100%`.
+  - Align `final_ctx_recall_ans` to Intent-to-Treat (`0.0` on error) while reporting `completed_ctx_recall_ans` + `n_completed_ans` separately.
+  - Add round-level `round_acc_ctx` / `round_acc_sem` + `n_acc_rounds` (alongside `all_compactions_accepted` and `any_compaction_accepted`).
+  - Stop coercing `None -> 0` in `superseded_forbidden_total` / `unsupported_value_error_count`; split `ans_forbidden_total` vs `unans_forbidden_total` and add `unparseable_prose_count` + `raw_text_forbidden_total`.
+  - Add `context_unassigned_recall` (dialogue-only, excluding system prompt & question) for `unanswerable` items to separate genuine null-state retention from amnesic `Abst=100%`.
   - Gate `final_probe` `bm25_select` by `trigger_tokens`; check `ContextTruncatedByServer` (`ptok >= num_ctx - 64`) on **every** `summary` and `downstream` call (including `gold_intro == 3`).
-- [ ] **P0.2 Exact token counting & 4-class heuristic (`src/gena_optimizer/tokens.py`, `benchmarks/stage_c.py`):**
-  - Add 4th character class `symbol_digit_chars_per_token` (~`2.0`) in `script_aware_token_count` to eliminate the `1.65×–1.93×` undercount on JSON/telemetry logs; validate `est/actual ∈ [0.90, 1.15]` across all 3 models.
-  - Support exact HF tokenizer counters as default for Stage C/D core runs (keeping heuristics as an explicit ablation!).
-- [ ] **P0.3 KV-cache isolation & 2-pass execution (`benchmarks/stage_c.py`, `benchmarks/economics.py`):**
-  - Enforce strict KV-cache isolation between `(session, mode)` (eliminate `99.97%` cross-mode cache leak and FP16 non-determinism between `ru_rel` and `language_matched_rel`); skip redundant `ru_rel` on RU when identical to `language_matched_rel`.
-  - Implement mathematically equivalent **2-pass mode** (Pass 1: batch compaction → unload summarizer → Pass 2: batch downstream answers) to eliminate VRAM/SSD thrashing on 18 GB RAM for asymmetric pairs and embedding baselines.
+- [x] **P0.2 Exact token counting & 4-class heuristic (`src/gena_optimizer/tokens.py`, `benchmarks/stage_c.py`):**
+  - Add 4th character class `symbol_digit_chars_per_token=1.0` in `script_aware_token_count` / `calibrated_script_counter` to eliminate the `1.65×–1.93×` undercount on JSON/telemetry logs (`est/actual ∈ [0.90, 1.12]` across all 3 models while keeping `src/gena_optimizer` zero-dependency).
+  - Support exact cached HF tokenizer counters (`--hf-tokenizer`) as default for Stage C/D core runs (keeping heuristics as an explicit ablation!).
+- [x] **P0.3 KV-cache isolation & 2-pass execution (`benchmarks/stage_c.py`, `benchmarks/economics.py`):**
+  - Enforce strict per-`(session, mode)` KV-cache isolation by default (`build_ollama_kv_flusher`, separate Pass 1 / Pass 2 flushers, `kv_cache_isolated` guarded in `checkpoint_meta.json`); omit redundant `ru_rel` via explicit `--modes` in Phase 1/2 core runs.
+  - Implement mathematically equivalent **2-pass mode** (`prepare_stage_c_session` → `unload_ollama_model` → `answer_stage_c_session`, auto-enabled for asymmetric pairs) to eliminate VRAM/SSD thrashing on 18 GB RAM; added `language_matched_salience_rel` prompt-only control mode.
   - Add `summarizer_fertility_multiplier` to `economics.py:simulate_session` and first-turn write-cost savings to `pre_cache_pruning=True`.
 
-### Phase 1: Diagnostic Dev Run, Crowding-Out De-Confound & Frontier Sanity Check (2027-01-06 – 2027-01-22)
-*Freeze current `Stage C v2` (`n=24`) strictly as **Dev / Diagnostic Suite** (never report as final held-out test).*
+### Phase 1: Diagnostic Dev Run, Crowding-Out De-Confound & Local-First Scaling (2027-01-06 – 2027-01-22)
+*Freeze current `Stage C v2` (`n=24`) strictly as **Dev / Diagnostic Suite** (never report as final held-out test). **Budget order:** maximize all `$0` local runs first across Phases 1–2, then run targeted paid frontier API strengthening (`~$3–$5` on `DeepSeek-V3` / `GPT-4o-mini`) after local protocols are locked to eliminate scale-only limitations.*
 
-- [ ] **P1.1 De-confound preflight (`n=12 = 6 RU + 6 EN`, 3 local 16k models):**
-  Compare `original`, `qwen3-embedding:4b` (query-time dense retrieval, matched token budget), `en_struct_rel`, `language_matched_rel` (exact token budget), and **`language_matched_salience_prompt_only`** (1–2 sentence salience directive prioritizing specifications/IDs/rules/updates over nominal telemetry—zero new code), plus a mini-control with matched-length prose noise and randomized fact positions.
-- [ ] **P1.2 Frontier / Large-Model Scale Control (`~$1–$2` total API or free Colab/Kaggle `Qwen-32B`):**
-  Run `DeepSeek-V3` (671B) + `GPT-4o-mini` on Gate 0 v2 (4 core modes) and Stage C Dev `n=12` (4 core modes) to test whether drift, fertility truncation, and rolling state loss persist beyond Q4 ≤10B local models.
-- [ ] **P1.3 Early Scorer Calibration Pilot (`n=20` stratified RU/EN summaries & answers):**
+- [ ] **P1.1 Local De-Confound Preflight (`$0`, `n=12 = 6 RU + 6 EN`, 3 local 16k models):**
+  Compare `original`, `qwen3-embedding:4b` (query-time dense retrieval, matched token budget), `en_struct_rel`, `language_matched_rel` (exact/4-class token budget), and **`language_matched_salience_rel`** (1–2 sentence salience directive prioritizing specifications/IDs/rules/updates over nominal telemetry—zero new code), plus a mini-control with matched-length prose noise and randomized fact positions.
+- [ ] **P1.2 Early Scorer Calibration Pilot (`$0`, `n=20` stratified RU/EN summaries & answers):**
   Check for systematic morphology/exception blind spots before scaling Phase 2.
+- [ ] **P1.3 Frontier / Large-Model Scale Strengthening (deferred until local Phase 1/2 protocol is locked; `~$3–$5` total API or free Colab/Kaggle `Qwen-32B`):**
+  Run `DeepSeek-V3` (671B) + `GPT-4o-mini` on Gate 0 v2 (4 core modes) and final held-out `Stage C-eval` / `RUMBA` slices (4 core modes) to verify that drift, fertility truncation, and rolling state loss persist beyond Q4 ≤10B local models and eliminate scale-only Limitations.
 - [ ] **DECISION GATE 1 (2027-01-20 – 2027-01-25) — Hard Lock:**
   1. Lock **one primary venue** (**CODI & CRAC 2027**, 2027-04-25) and **one unified RQ** (either *Cross-Lingual Interaction `Language × Fertility × Rolling Depth`* or *Diagnostic Protocol* if GEM CFP fits better).
   2. Decide whether **Stage D** is needed beyond calibrated `prompt-only + exact tokenizer`:

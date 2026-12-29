@@ -173,3 +173,69 @@ def test_economics_cli_outputs_valid_json_and_markdown(capsys):
     assert main(["--format", "markdown"]) == 0
     md = capsys.readouterr().out
     assert "Break-even turns K*" in md
+
+
+def test_asymmetric_summarizer_fertility_and_pre_cache_write_savings():
+    same_fert = simulate_session(
+        turns=12,
+        tokens_per_turn_en=1_000,
+        trigger_tokens=8_000,
+        keep_recent_turns=2,
+        compression_ratio=0.35,
+        summarizer=PRESETS["gpt_4o_mini"],
+        downstream=PRESETS["gpt_4_1"],
+        fertility_multiplier=1.51,
+        summarizer_fertility_multiplier=1.51,
+    )
+    ru_adapted_sum = simulate_session(
+        turns=12,
+        tokens_per_turn_en=1_000,
+        trigger_tokens=8_000,
+        keep_recent_turns=2,
+        compression_ratio=0.35,
+        summarizer=PRESETS["gpt_4o_mini"],
+        downstream=PRESETS["gpt_4_1"],
+        fertility_multiplier=1.51,
+        summarizer_fertility_multiplier=1.10,
+    )
+    assert ru_adapted_sum.compaction_triggers >= 1
+    assert ru_adapted_sum.compacted_cost_usd < same_fert.compacted_cost_usd
+    with pytest.raises(ValueError, match="summarizer_fertility_multiplier"):
+        simulate_session(
+            turns=4,
+            tokens_per_turn_en=1_000,
+            trigger_tokens=2_000,
+            keep_recent_turns=1,
+            compression_ratio=0.4,
+            summarizer=PRESETS["gpt_4o_mini"],
+            downstream=PRESETS["gpt_4_1"],
+            summarizer_fertility_multiplier=0.0,
+        )
+
+    post_cache = compute_break_even(
+        CompactionScenario(
+            older_tokens_en=10_000,
+            recent_tokens_en=2_000,
+            compression_ratio=0.40,
+            summarizer=PRESETS["gpt_4o_mini"],
+            downstream=PRESETS["claude_sonnet"],
+            fertility_multiplier=1.51,
+            cache_mode="warm",
+            pre_cache_pruning=False,
+        )
+    )
+    pre_cache = compute_break_even(
+        CompactionScenario(
+            older_tokens_en=10_000,
+            recent_tokens_en=2_000,
+            compression_ratio=0.40,
+            summarizer=PRESETS["gpt_4o_mini"],
+            downstream=PRESETS["claude_sonnet"],
+            fertility_multiplier=1.51,
+            cache_mode="warm",
+            pre_cache_pruning=True,
+        )
+    )
+    assert pre_cache.cache_invalidation_penalty_usd < 0.0
+    assert pre_cache.upfront_cost_usd < post_cache.upfront_cost_usd
+    assert pre_cache.break_even_turns_k < post_cache.break_even_turns_k

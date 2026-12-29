@@ -16,6 +16,7 @@ TokenCounter = Callable[[str], int]
 _CHARS_PER_TOKEN = 4
 _CYRILLIC_CHARS_PER_TOKEN = 2.5
 _CJK_CHARS_PER_TOKEN = 1.5
+_SYMBOL_DIGIT_CHARS_PER_TOKEN = 1.0
 _TOKENS_PER_MESSAGE = 4  # rough cost of role and message framing
 
 # Empirically calibrated (latin_chars_per_token, cyrillic_chars_per_token) presets from the
@@ -59,26 +60,33 @@ def script_aware_token_count(
     latin_chars_per_token: float = _CHARS_PER_TOKEN,
     cyrillic_chars_per_token: float = _CYRILLIC_CHARS_PER_TOKEN,
     cjk_chars_per_token: float = _CJK_CHARS_PER_TOKEN,
+    symbol_digit_chars_per_token: float | None = None,
 ) -> int:
-    """Estimate tokens accounting for higher BPE fertility on Cyrillic and CJK scripts.
+    """Estimate tokens accounting for BPE fertility on Cyrillic, CJK, and structured symbols/digits.
 
     Global multilingual tokenizers typically require ~1.4x-2.0x more tokens per
-    character on Cyrillic than on English prose. Using an English ``chars / 4``
-    heuristic silently undercounts Russian prompts and delays compaction triggers.
+    character on Cyrillic than on English prose, and ~1.0 char/token on dense
+    JSON/XML/log digits and punctuation. Passing ``symbol_digit_chars_per_token``
+    enables 4-class counting that avoids ~1.6x-1.9x undercounts on telemetry logs.
     """
     if latin_chars_per_token <= 0 or cyrillic_chars_per_token <= 0 or cjk_chars_per_token <= 0:
         raise ValueError("chars_per_token parameters must be positive")
+    if symbol_digit_chars_per_token is not None and symbol_digit_chars_per_token <= 0:
+        raise ValueError("symbol_digit_chars_per_token must be positive")
     if not text:
         return 0
     latin_inv = 1.0 / latin_chars_per_token
     cyrillic_inv = 1.0 / cyrillic_chars_per_token
     cjk_inv = 1.0 / cjk_chars_per_token
+    sym_inv = (1.0 / symbol_digit_chars_per_token) if symbol_digit_chars_per_token else None
     estimate = 0.0
     for char in text:
         if _is_cyrillic(char):
             estimate += cyrillic_inv
         elif _is_cjk(char):
             estimate += cjk_inv
+        elif sym_inv is not None and not (char.isascii() and (char.isalpha() or char == " ")):
+            estimate += sym_inv
         else:
             estimate += latin_inv
     return math.ceil(estimate)
@@ -89,23 +97,32 @@ def script_aware_counter(
     latin_chars_per_token: float = _CHARS_PER_TOKEN,
     cyrillic_chars_per_token: float = _CYRILLIC_CHARS_PER_TOKEN,
     cjk_chars_per_token: float = _CJK_CHARS_PER_TOKEN,
+    symbol_digit_chars_per_token: float | None = None,
 ) -> TokenCounter:
     """Return a configured :func:`script_aware_token_count` callable."""
     if latin_chars_per_token <= 0 or cyrillic_chars_per_token <= 0 or cjk_chars_per_token <= 0:
         raise ValueError("chars_per_token parameters must be positive")
+    if symbol_digit_chars_per_token is not None and symbol_digit_chars_per_token <= 0:
+        raise ValueError("symbol_digit_chars_per_token must be positive")
     return lambda text: script_aware_token_count(
         text,
         latin_chars_per_token=latin_chars_per_token,
         cyrillic_chars_per_token=cyrillic_chars_per_token,
         cjk_chars_per_token=cjk_chars_per_token,
+        symbol_digit_chars_per_token=symbol_digit_chars_per_token,
     )
 
 
-def calibrated_script_counter(preset: str = "conservative") -> TokenCounter:
-    """Return a script-aware counter calibrated for a specific tokenizer family.
+def calibrated_script_counter(
+    preset: str = "conservative",
+    *,
+    symbol_digit_chars_per_token: float | None = _SYMBOL_DIGIT_CHARS_PER_TOKEN,
+) -> TokenCounter:
+    """Return a 4-class script-aware counter calibrated for a specific tokenizer family.
 
     Valid presets: ``conservative``, ``yandex``, ``gigachat``, ``tpro``, ``o200k``,
-    ``deepseek``, ``qwen``, ``cl100k``.
+    ``deepseek``, ``qwen``, ``cl100k``. Includes ``symbol_digit_chars_per_token=1.0``
+    by default so JSON/telemetry logs stay within ~0.90x-1.12x of provider token counts.
     """
     key = preset.strip().lower()
     if key not in CALIBRATED_CYRILLIC_PRESETS:
@@ -115,6 +132,7 @@ def calibrated_script_counter(preset: str = "conservative") -> TokenCounter:
     return script_aware_counter(
         latin_chars_per_token=latin_cpt,
         cyrillic_chars_per_token=cyrillic_cpt,
+        symbol_digit_chars_per_token=symbol_digit_chars_per_token,
     )
 
 

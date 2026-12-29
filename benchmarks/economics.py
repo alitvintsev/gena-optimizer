@@ -217,15 +217,17 @@ def compute_break_even(scenario: CompactionScenario) -> BreakEvenResult:
         # Under warm prefix caching, each subsequent turn pays cached_input_per_million
         # on the retained prefix. Mutating the prefix after it was cached invalidates
         # cache entries for both the new summary and the preserved recent tail.
+        write_delta = down.effective_cache_write_per_million - down.cached_input_per_million
         if scenario.pre_cache_pruning:
-            cache_penalty = 0.0
+            # Pruning before initial cache write avoids writing (older_down - summary_down).
+            first_turn_write_savings = (older_down - summary_down) * max(0.0, write_delta) / 1e6
+            cache_penalty = -first_turn_write_savings
         else:
             invalidated_tokens = summary_down + recent_down
-            write_delta = down.effective_cache_write_per_million - down.cached_input_per_million
             cache_penalty = invalidated_tokens * max(0.0, write_delta) / 1_000_000.0
         per_turn_savings = (older_down - summary_down) * down.cached_input_per_million / 1_000_000.0
 
-    upfront = compaction_cost + cache_penalty
+    upfront = max(0.0, compaction_cost + cache_penalty)
     k_star = math.inf if per_turn_savings <= 0 else upfront / per_turn_savings
     return BreakEvenResult(
         older_tokens_actual=older_down,
@@ -249,6 +251,7 @@ def simulate_session(
     summarizer: ModelTariff,
     downstream: ModelTariff,
     fertility_multiplier: float = 1.0,
+    summarizer_fertility_multiplier: float | None = None,
     output_tokens_per_turn: int = 200,
     min_savings_ratio: float = 0.0,
     cooldown_turns: int = 0,
@@ -272,9 +275,16 @@ def simulate_session(
         raise ValueError("cache_mode must be 'warm' or 'cold'")
     if local_counter_underestimate <= 0:
         raise ValueError("local_counter_underestimate must be positive")
+    if summarizer_fertility_multiplier is not None and summarizer_fertility_multiplier <= 0:
+        raise ValueError("summarizer_fertility_multiplier must be positive")
 
     turn_tokens = round(tokens_per_turn_en * fertility_multiplier)
     turn_output = round(output_tokens_per_turn * fertility_multiplier)
+    sum_fertility_scale = (
+        summarizer_fertility_multiplier / fertility_multiplier
+        if summarizer_fertility_multiplier is not None
+        else 1.0
+    )
 
     full_history: list[int] = []
     compact_history: list[int] = []
@@ -312,9 +322,9 @@ def simulate_session(
             recent_slice = compact_history[split:]
             summary_tokens = max(1, round(older_tokens * compression_ratio))
 
-            # Charge summarizer regardless of acceptance/rejection
-            sum_in = summarizer_overhead_tokens + older_tokens
-            sum_out = summary_tokens + reasoning_tokens
+            # Charge summarizer regardless of acceptance/rejection (using its own fertility)
+            sum_in = summarizer_overhead_tokens + older_tokens * sum_fertility_scale
+            sum_out = summary_tokens * sum_fertility_scale + reasoning_tokens
             compact_cost += (
                 sum_in * summarizer.input_per_million + sum_out * summarizer.output_per_million
             ) / 1_000_000.0

@@ -5,8 +5,8 @@ verdicts:
 1. 24 completely novel sessions (12 RU + 12 EN) disjoint from Gate 0 and independent
    across RU/EN (distinct entities, values, numbers, IDs, rules — not word-for-word
    translations) for 18 independent answerable + 6 independent unanswerable units.
-2. 15 diverse operational noise templates per language (default 10 blocks/round = ~4.2k-6.5k
-   tokens across 3 rounds), triggering exactly 3 sequential rolling compactions on all
+2. 15 diverse operational noise templates per language (default 14 blocks/round = ~6.9k-8.8k
+   provider tokens across 3 rounds), triggering exactly 3 sequential rolling compactions on all
    calibrated tokenizer presets (``yandex``, ``gigachat``, ``qwen``, ``o200k``).
 3. Balanced ``tool_only`` stratification across rounds R1/R2/R3 and categories (0%
    category x round collinearity), breaking ``observation_masking`` (0% on tool-only)
@@ -29,7 +29,10 @@ import platform
 import re
 import subprocess
 import time
+import urllib.request
+import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -50,7 +53,7 @@ from gena_optimizer import (
 from gena_optimizer.compaction import SUMMARY_HEADER
 from gena_optimizer.tokens import TokenCounter
 
-from .dataset import _RU_PREDICATE_STEMS, evaluate
+from .dataset import _EN_PREDICATE_STEMS, _RU_PREDICATE_STEMS, evaluate
 from .gate0 import (
     apply_bm25_select,
     apply_head_tail,
@@ -72,6 +75,21 @@ ANSWER_INSTRUCTIONS_RU = (
     "Без пояснений и лишнего текста."
 )
 
+# Symmetric RU/EN salience-focused compaction prompts (Phase 1 prompt-only control:
+# identical to COMPACT_{RU,EN_STRUCTURED}_INSTRUCTIONS + 1 directive to collapse nominal logs).
+COMPACT_RU_SALIENCE_INSTRUCTIONS = (
+    COMPACT_RU_INSTRUCTIONS
+    + "\n\nРутинные штатные проверки и логи мониторинга без отклонений сворачивай в одну "
+    "краткую строку без перечисления их метрик; приоритет — спецификациям, идентификаторам, "
+    "запретам/исключениям, аномалиям и обновлениям состояния."
+)
+COMPACT_EN_SALIENCE_INSTRUCTIONS = (
+    COMPACT_EN_STRUCTURED_INSTRUCTIONS
+    + "\n\nCollapse routine nominal health checks and monitoring logs with no anomalies into "
+    "a single brief line without listing their metrics; prioritize specifications, IDs, "
+    "prohibitions/exceptions, anomalies, and state updates."
+)
+
 STAGE_C_ZERO_MODES = (
     "original",
     "sliding_window",
@@ -84,8 +102,63 @@ STAGE_C_LLM_MODES = (
     "en_struct_rel",
     "ru_rel",
     "language_matched_rel",
+    "language_matched_salience_rel",
 )
 STAGE_C_ALL_MODES = (*STAGE_C_ZERO_MODES, *STAGE_C_LLM_MODES)
+
+
+def hf_tokenizer_counter(repo_id: str, *, local_files_only: bool = True) -> TokenCounter:
+    """Return an exact token counter backed by a cached Hugging Face AutoTokenizer."""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:  # pragma: no cover - optional research dependency
+        raise ImportError(
+            "transformers is required for --hf-tokenizer; install transformers & sentencepiece"
+        ) from exc
+    tok = AutoTokenizer.from_pretrained(repo_id, local_files_only=local_files_only)
+    return lambda text: len(tok.encode(text, add_special_tokens=False))
+
+
+def _ollama_root(base_url: str) -> str:
+    root = base_url.rstrip("/")
+    return root[:-3] if root.endswith("/v1") else root
+
+
+def build_ollama_kv_flusher(
+    base_url: str, model_name: str, *, timeout: float = 60.0
+) -> Callable[[], None]:
+    """Return a fast KV-slot flusher that sends a unique 1-token nonce without unloading weights."""
+    chat_url = f"{_ollama_root(base_url)}/api/chat"
+
+    def _flush() -> None:
+        nonce = uuid.uuid4().hex
+        payload = json.dumps(
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": f"[KV_CACHE_RESET nonce={nonce}]"}],
+                "stream": False,
+                "keep_alive": "60m",
+                "options": {"num_predict": 1, "temperature": 0},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            chat_url, data=payload, headers={"Content-Type": "application/json"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+
+    return _flush
+
+
+def unload_ollama_model(base_url: str, model_name: str, *, timeout: float = 30.0) -> None:
+    """Unload an Ollama model cleanly from unified memory between 2-pass stages."""
+    chat_url = f"{_ollama_root(base_url)}/api/chat"
+    payload = json.dumps({"model": model_name, "messages": [], "keep_alive": 0}).encode("utf-8")
+    req = urllib.request.Request(
+        chat_url, data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
 
 
 def sublinear_summary_target(
@@ -411,11 +484,15 @@ def _make_noise_block(
 
 
 def _default_context_pattern(field: str, value: str, *, category: str) -> str:
-    """Build morphology- and word-boundary-aware context_pattern for Stage C facts."""
+    """Build morphology-, polarity-, and word-boundary-aware context_pattern for Stage C."""
     if not value:
         return r".*"
-    if category == "negations_exceptions" and value.casefold() in _RU_PREDICATE_STEMS:
-        return rf"\b{_RU_PREDICATE_STEMS[value.casefold()]}\b"
+    if category == "negations_exceptions":
+        low = value.casefold()
+        if low in _RU_PREDICATE_STEMS:
+            return rf"(?<!\bне )(?<!\bnot )\b{_RU_PREDICATE_STEMS[low]}\b"
+        if low in _EN_PREDICATE_STEMS:
+            return rf"(?<!\bnot )\b{_EN_PREDICATE_STEMS[low]}\b"
     escaped = re.escape(value)
     # Prevent short 2-3 char alphanumeric codes matching inside hashes.
     if len(value) <= 3 and value.isalnum():
@@ -1418,13 +1495,18 @@ def _older_split_tokens(
     return max(1, count_message_tokens(dialogue[:split], counter))
 
 
-def run_stage_c_session(
+def _check_server_ctx_truncation(rec: dict[str, Any], server_num_ctx: int | None) -> bool:
+    """Return True when provider prompt_tokens hits or approaches the server num_ctx ceiling."""
+    if server_num_ctx is None or rec.get("usage") is None:
+        return False
+    return int(rec["usage"]["input_tokens"]) >= (server_num_ctx - 64)
+
+
+def prepare_stage_c_session(
     session: dict[str, Any],
-    label: dict[str, Any],
     mode: str,
     *,
     summarizer: MeteredModel | None,
-    downstream: MeteredModel | None,
     counter: TokenCounter,
     trigger_tokens: int = 1200,
     keep_recent: int = 4,
@@ -1432,15 +1514,13 @@ def run_stage_c_session(
     max_summary_cap: int = 640,
     min_savings_ratio: float = 0.0,
     ensure_alternating_roles: bool = False,
-    answer_max_tokens: int = 512,
+    server_num_ctx: int | None = None,
 ) -> dict[str, Any]:
-    """Execute one 3-round rolling session and evaluate on all post-intro rounds."""
+    """Pass 1: run rolling compaction/baselines across all 3 rounds without downstream calls."""
     if mode not in STAGE_C_ALL_MODES:
         raise ValueError(f"unknown Stage C mode: {mode}")
     if summarizer is not None:
         summarizer.reset()
-    if downstream is not None:
-        downstream.reset()
 
     sys_prompt = ANSWER_INSTRUCTIONS_RU if session["language"] == "ru" else ANSWER_INSTRUCTIONS
     rolling: list[Message] = [Message("system", sys_prompt)]
@@ -1452,11 +1532,9 @@ def run_stage_c_session(
     compactions_rejected = 0
     compaction_reasons: list[str] = []
     candidate_summaries: list[dict[str, Any]] = []
-    round_traces: list[dict[str, Any]] = []
-    tagged_calls: list[dict[str, Any]] = []
+    prepared_rounds: list[dict[str, Any]] = []
+    sum_calls: list[dict[str, Any]] = []
     error: str | None = None
-    prev_orig_prompt_tokens: int | None = None
-    prev_raw_tokens: int = 0
     started = time.perf_counter()
 
     try:
@@ -1466,7 +1544,6 @@ def run_stage_c_session(
             rolling.extend(turn_msgs)
 
             sum_start = len(summarizer.records) if summarizer is not None else 0
-            down_start = len(downstream.records) if downstream is not None else 0
             tokens_before_round = count_message_tokens(rolling, counter)
             raw_tokens_round = count_message_tokens(raw_history, counter)
             r_comp_status = "not_applicable"
@@ -1475,7 +1552,7 @@ def run_stage_c_session(
             r_target: int | None = None
             r_api_cap: int | None = None
 
-            if mode == "original" or mode == "bm25_select":
+            if mode in {"original", "bm25_select"}:
                 # bm25_select retrieves non-destructively from raw_history at query time below.
                 pass
             elif mode == "sliding_window":
@@ -1508,6 +1585,12 @@ def run_stage_c_session(
                         instructions = COMPACT_RU_INSTRUCTIONS
                     elif mode == "en_struct_rel":
                         instructions = COMPACT_EN_STRUCTURED_INSTRUCTIONS
+                    elif mode == "language_matched_salience_rel":
+                        instructions = (
+                            COMPACT_RU_SALIENCE_INSTRUCTIONS
+                            if session["language"] == "ru"
+                            else COMPACT_EN_SALIENCE_INSTRUCTIONS
+                        )
                     else:
                         instructions = DEFAULT_INSTRUCTIONS
 
@@ -1556,7 +1639,7 @@ def run_stage_c_session(
 
             if summarizer is not None:
                 for rec in summarizer.records[sum_start:]:
-                    tagged_calls.append(
+                    sum_calls.append(
                         {
                             **rec,
                             "round": r_idx,
@@ -1565,6 +1648,8 @@ def run_stage_c_session(
                             "api_cap": r_api_cap,
                         }
                     )
+                    if error is None and _check_server_ctx_truncation(rec, server_num_ctx):
+                        error = "ContextTruncatedByServer"
 
             if error is not None:
                 break
@@ -1583,25 +1668,102 @@ def run_stage_c_session(
                     r_comp_status, r_comp_reason = "accepted", "bm25_select"
                 else:
                     round_probe = raw_probe_now
+                    r_comp_status, r_comp_reason = "not_triggered", "below_threshold"
                 tokens_after_round = count_message_tokens(round_probe[:-1], counter)
             else:
                 round_probe = [*rolling, Message("user", session["question"])]
                 tokens_after_round = count_message_tokens(rolling, counter)
 
-            gold_available = r_idx >= gold_intro
+            prepared_rounds.append(
+                {
+                    "round": r_idx,
+                    "gold_available": r_idx >= gold_intro,
+                    "compaction_status": r_comp_status,
+                    "compaction_reason": r_comp_reason,
+                    "compactions_accepted_so_far": compactions_accepted,
+                    "older_tokens": r_older_tok,
+                    "target_summary_tokens": r_target,
+                    "api_cap": r_api_cap,
+                    "raw_tokens": raw_tokens_round,
+                    "rolling_tokens_before": tokens_before_round,
+                    "rolling_tokens_after": tokens_after_round,
+                    "probe_messages": [m.to_dict() for m in round_probe],
+                }
+            )
+    except Exception as exc:
+        error = type(exc).__name__
+
+    active_summary: str | None = None
+    for msg in rolling:
+        for hdr in (SUMMARY_HEADER, SUMMARY_HEADER_RU):
+            if msg.content.startswith(hdr):
+                active_summary = msg.content[len(hdr) :]
+                break
+        if active_summary is not None:
+            break
+
+    raw_probe = [*raw_history, Message("user", session["question"])]
+    return {
+        "id": session["id"],
+        "mode": mode,
+        "error": error,
+        "compactions_triggered": compactions_triggered,
+        "compactions_accepted": compactions_accepted,
+        "compactions_rejected": compactions_rejected,
+        "compaction_reasons": compaction_reasons,
+        "active_summary_text": active_summary,
+        "candidate_summaries": candidate_summaries,
+        "prepared_rounds": prepared_rounds,
+        "raw_final_tokens": count_message_tokens(raw_probe, counter) if error is None else None,
+        "sum_calls": sum_calls,
+        "pass1_latency_seconds": time.perf_counter() - started,
+    }
+
+
+def answer_stage_c_session(
+    prepared: dict[str, Any],
+    session: dict[str, Any],
+    label: dict[str, Any],
+    *,
+    downstream: MeteredModel | None,
+    counter: TokenCounter,
+    answer_max_tokens: int = 512,
+    server_num_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Pass 2: run downstream answers on prepared probes and compute full Stage C metrics."""
+    if downstream is not None:
+        downstream.reset()
+
+    mode = prepared["mode"]
+    gold_intro = int(session.get("gold_intro_round", 1))
+    error: str | None = prepared["error"]
+    round_traces: list[dict[str, Any]] = []
+    down_calls: list[dict[str, Any]] = []
+    prev_orig_prompt_tokens: int | None = None
+    prev_raw_tokens = 0
+    started = time.perf_counter()
+
+    try:
+        for pr in prepared["prepared_rounds"]:
+            r_idx = int(pr["round"])
+            gold_available = bool(pr["gold_available"])
+            round_probe = [Message(m["role"], m["content"]) for m in pr["probe_messages"]]
+            down_start = len(downstream.records) if downstream is not None else 0
             round_answer = ""
             round_scored: dict[str, Any] | None = None
-            if gold_available:
+
+            if gold_available and error is None:
                 if downstream is not None:
                     round_answer = downstream.complete(round_probe, max_tokens=answer_max_tokens)
                     for rec in downstream.records[down_start:]:
-                        tagged_calls.append({**rec, "round": r_idx})
-                        # Guard against silent Ollama num_ctx left-truncation on original.
-                        if mode == "original" and rec.get("usage") is not None:
-                            ptok = rec["usage"]["input_tokens"]
+                        down_calls.append({**rec, "round": r_idx})
+                        if _check_server_ctx_truncation(rec, server_num_ctx):
+                            error = "ContextTruncatedByServer"
+                        elif mode == "original" and rec.get("usage") is not None:
+                            ptok = int(rec["usage"]["input_tokens"])
                             if (
                                 prev_orig_prompt_tokens is not None
-                                and (raw_tokens_round - prev_raw_tokens) >= 900
+                                and (int(pr["raw_tokens"]) - prev_raw_tokens) >= 900
                                 and (ptok - prev_orig_prompt_tokens) < 200
                             ):
                                 error = "ContextTruncatedByServer"
@@ -1609,20 +1771,21 @@ def run_stage_c_session(
                 round_scored = evaluate(
                     round_answer, label, round_probe, category=session["category"]
                 )
-            prev_raw_tokens = raw_tokens_round
+            prev_raw_tokens = int(pr["raw_tokens"])
 
             round_traces.append(
                 {
                     "round": r_idx,
                     "gold_available": gold_available,
-                    "compaction_status": r_comp_status,
-                    "compaction_reason": r_comp_reason,
-                    "older_tokens": r_older_tok,
-                    "target_summary_tokens": r_target,
-                    "api_cap": r_api_cap,
-                    "raw_tokens": raw_tokens_round,
-                    "rolling_tokens_before": tokens_before_round,
-                    "rolling_tokens_after": tokens_after_round,
+                    "compaction_status": pr["compaction_status"],
+                    "compaction_reason": pr["compaction_reason"],
+                    "compactions_accepted_so_far": pr["compactions_accepted_so_far"],
+                    "older_tokens": pr["older_tokens"],
+                    "target_summary_tokens": pr["target_summary_tokens"],
+                    "api_cap": pr["api_cap"],
+                    "raw_tokens": pr["raw_tokens"],
+                    "rolling_tokens_before": pr["rolling_tokens_before"],
+                    "rolling_tokens_after": pr["rolling_tokens_after"],
                     "answer": round_answer if gold_available else None,
                     "strict_correct": round_scored["correct"] if round_scored else None,
                     "extracted_valid_answer": (
@@ -1635,11 +1798,17 @@ def run_stage_c_session(
                     "context_fact_recall": (
                         round_scored["context_fact_recall"] if round_scored else None
                     ),
+                    "context_unassigned_recall": (
+                        round_scored["context_unassigned_recall"] if round_scored else None
+                    ),
                     "abstention_correct": (
                         round_scored["abstention_correct"] if round_scored else None
                     ),
                     "normalized_forbidden_claims": (
                         round_scored["normalized_forbidden_claims"] if round_scored else None
+                    ),
+                    "raw_text_forbidden_claims": (
+                        round_scored["raw_text_forbidden_claims"] if round_scored else None
                     ),
                     "unsupported_value_error": (
                         round_scored["unsupported_value_error"] if round_scored else None
@@ -1651,17 +1820,13 @@ def run_stage_c_session(
     except Exception as exc:
         error = type(exc).__name__
 
-    if mode == "bm25_select" and error is None:
-        raw_probe_final = [*raw_history, Message("user", session["question"])]
-        final_probe = apply_bm25_select(
-            raw_probe_final,
-            keep_recent=keep_recent + 1,
-            budget_ratio=0.35,
-            counter=counter,
-            preserve_tool_pairs=True,
-        )
+    if prepared["prepared_rounds"] and error is None:
+        final_probe = [
+            Message(m["role"], m["content"])
+            for m in prepared["prepared_rounds"][-1]["probe_messages"]
+        ]
     else:
-        final_probe = [*rolling, Message("user", session["question"])]
+        final_probe = []
 
     final_trace = round_traces[-1] if (round_traces and error is None) else None
     final_answer = (final_trace["answer"] or "") if final_trace else ""
@@ -1670,26 +1835,28 @@ def run_stage_c_session(
         final_scored["correct"] = False
         final_scored["semantic_correct"] = False
         final_scored["context_fact_recall"] = None
+        final_scored["context_unassigned_recall"] = None
         if session["unanswerable"]:
             final_scored["abstention_correct"] = False
 
-    raw_probe = [*raw_history, Message("user", session["question"])]
-    raw_final_tokens = count_message_tokens(raw_probe, counter) if error is None else None
-    rolling_final_tokens = count_message_tokens(final_probe, counter) if error is None else None
+    raw_final_tokens = prepared["raw_final_tokens"] if error is None else None
+    rolling_final_tokens = (
+        count_message_tokens(final_probe, counter) if (error is None and final_probe) else None
+    )
     local_saved_ratio = (
         (raw_final_tokens - rolling_final_tokens) / raw_final_tokens
         if (raw_final_tokens and rolling_final_tokens is not None)
         else None
     )
 
-    active_summary: str | None = None
-    for msg in rolling:
-        for hdr in (SUMMARY_HEADER, SUMMARY_HEADER_RU):
-            if msg.content.startswith(hdr):
-                active_summary = msg.content[len(hdr) :]
-                break
-        if active_summary is not None:
-            break
+    tagged_calls = sorted(
+        [*prepared["sum_calls"], *down_calls],
+        key=lambda rec: (int(rec.get("round", 0)), 0 if rec.get("stage") == "summary" else 1),
+    )
+    total_latency = float(prepared["pass1_latency_seconds"]) + (time.perf_counter() - started)
+    comp_trig = int(prepared["compactions_triggered"])
+    comp_acc = int(prepared["compactions_accepted"])
+    comp_rej = int(prepared["compactions_rejected"])
 
     return {
         "id": session["id"],
@@ -1705,26 +1872,67 @@ def run_stage_c_session(
         "raw_final_tokens": raw_final_tokens,
         "rolling_final_tokens": rolling_final_tokens,
         "local_saved_ratio": local_saved_ratio,
-        "compactions_triggered": compactions_triggered,
-        "compactions_accepted": compactions_accepted,
-        "compactions_rejected": compactions_rejected,
-        "all_compactions_accepted": (
-            error is None and compactions_triggered > 0 and compactions_rejected == 0
-        ),
-        "compaction_reasons": compaction_reasons,
-        "active_summary_text": active_summary,
-        "candidate_summaries": candidate_summaries,
+        "compactions_triggered": comp_trig,
+        "compactions_accepted": comp_acc,
+        "compactions_rejected": comp_rej,
+        "all_compactions_accepted": (error is None and comp_trig > 0 and comp_rej == 0),
+        "any_compaction_accepted": (error is None and comp_acc > 0),
+        "compaction_reasons": prepared["compaction_reasons"],
+        "active_summary_text": prepared["active_summary_text"],
+        "candidate_summaries": prepared["candidate_summaries"],
         "round_traces": round_traces,
         "answer": final_answer,
-        "scenario_latency_seconds": time.perf_counter() - started,
+        "scenario_latency_seconds": total_latency,
         "call_records": tagged_calls,
         **aggregate_records(tagged_calls),
         **final_scored,
     }
 
 
+def run_stage_c_session(
+    session: dict[str, Any],
+    label: dict[str, Any],
+    mode: str,
+    *,
+    summarizer: MeteredModel | None,
+    downstream: MeteredModel | None,
+    counter: TokenCounter,
+    trigger_tokens: int = 1200,
+    keep_recent: int = 4,
+    abs_max_tokens: int = 256,
+    max_summary_cap: int = 640,
+    min_savings_ratio: float = 0.0,
+    ensure_alternating_roles: bool = False,
+    answer_max_tokens: int = 512,
+    server_num_ctx: int | None = None,
+) -> dict[str, Any]:
+    """Execute one 3-round rolling session (equivalent to Pass 1 + Pass 2)."""
+    prepared = prepare_stage_c_session(
+        session,
+        mode,
+        summarizer=summarizer,
+        counter=counter,
+        trigger_tokens=trigger_tokens,
+        keep_recent=keep_recent,
+        abs_max_tokens=abs_max_tokens,
+        max_summary_cap=max_summary_cap,
+        min_savings_ratio=min_savings_ratio,
+        ensure_alternating_roles=ensure_alternating_roles,
+        server_num_ctx=server_num_ctx,
+    )
+    return answer_stage_c_session(
+        prepared,
+        session,
+        label,
+        downstream=downstream,
+        counter=counter,
+        answer_max_tokens=answer_max_tokens,
+        server_num_ctx=server_num_ctx,
+    )
+
+
 def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize Stage C rolling results with strict intent-to-treat vs accepted separation."""
+    """Summarize Stage C rolling results with strict ITT vs complete-case and round-level splits."""
     orig_by_id: dict[str, dict[str, Any]] = {}
     for r in rows:
         if r["mode"] == "original" and r["error"] is None and r.get("usage") is not None:
@@ -1743,17 +1951,92 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         xturn_ans = [r for r in ans if r["fact_source"] == "cross_turn_update"]
         all_acc = [r for r in group if r.get("all_compactions_accepted")]
         all_acc_ans = [r for r in ans if r.get("all_compactions_accepted")]
+        any_acc_ans = [r for r in ans if r.get("any_compaction_accepted")]
 
-        ctx_vals = [r["context_fact_recall"] for r in ans if r["context_fact_recall"] is not None]
+        # Strict Intent-to-Treat (errors count as 0.0) + separate Complete-Case diagnostics.
+        completed_ans = [
+            r for r in ans if r["error"] is None and r["context_fact_recall"] is not None
+        ]
+        itt_ctx_ans = (
+            sum(0.0 if r["error"] is not None else (r["context_fact_recall"] or 0.0) for r in ans)
+            / len(ans)
+            if ans
+            else None
+        )
+        completed_ctx_ans = (
+            sum(r["context_fact_recall"] for r in completed_ans) / len(completed_ans)
+            if completed_ans
+            else None
+        )
         acc_ctx_vals = [
             r["context_fact_recall"] for r in all_acc_ans if r["context_fact_recall"] is not None
         ]
-        tool_ctx = [
-            r["context_fact_recall"] for r in tool_ans if r["context_fact_recall"] is not None
+        any_acc_ctx_vals = [
+            r["context_fact_recall"] for r in any_acc_ans if r["context_fact_recall"] is not None
         ]
-        xturn_ctx = [
-            r["context_fact_recall"] for r in xturn_ans if r["context_fact_recall"] is not None
+        tool_ctx_itt = (
+            sum(
+                0.0 if r["error"] is not None else (r["context_fact_recall"] or 0.0)
+                for r in tool_ans
+            )
+            / len(tool_ans)
+            if tool_ans
+            else None
+        )
+        xturn_ctx_itt = (
+            sum(
+                0.0 if r["error"] is not None else (r["context_fact_recall"] or 0.0)
+                for r in xturn_ans
+            )
+            / len(xturn_ans)
+            if xturn_ans
+            else None
+        )
+
+        # Round-level accepted metrics (all post-intro rounds where >=1 compaction was accepted).
+        acc_rounds = [
+            t
+            for r in ans
+            if r["error"] is None
+            for t in r.get("round_traces", [])
+            if t.get("gold_available") and int(t.get("compactions_accepted_so_far", 0)) >= 1
         ]
+        round_acc_ctx = (
+            sum(
+                t["context_fact_recall"] for t in acc_rounds if t["context_fact_recall"] is not None
+            )
+            / len(acc_rounds)
+            if acc_rounds
+            else None
+        )
+        round_acc_sem = (
+            sum(bool(t["semantic_correct"]) for t in acc_rounds) / len(acc_rounds)
+            if acc_rounds
+            else None
+        )
+
+        # Unanswerable memory vs amnesia diagnostic.
+        unassigned_vals = [
+            r["context_unassigned_recall"]
+            for r in unans
+            if r["error"] is None and r.get("context_unassigned_recall") is not None
+        ]
+        context_unassigned_recall = (
+            sum(unassigned_vals) / len(unassigned_vals) if unassigned_vals else None
+        )
+
+        # Separate parsed forbidden counts for answerable vs unanswerable + unparseable prose.
+        ans_parsed = [r for r in ans if r.get("normalized_forbidden_claims") is not None]
+        unans_parsed = [r for r in unans if r.get("normalized_forbidden_claims") is not None]
+        ans_forbidden_total = sum(int(r["normalized_forbidden_claims"]) for r in ans_parsed)
+        unans_forbidden_total = sum(int(r["normalized_forbidden_claims"]) for r in unans_parsed)
+        raw_text_forbidden_total = sum(
+            int(r["raw_text_forbidden_claims"])
+            for r in group
+            if r.get("raw_text_forbidden_claims") is not None
+        )
+        ans_unsup_parsed = [r for r in ans if r.get("unsupported_value_error") is not None]
+        unans_unsup_parsed = [r for r in unans if r.get("unsupported_value_error") is not None]
 
         # R1 -> R3 rolling retention curve on gold_intro_round == 1 answerable sessions.
         r1_ans = [
@@ -1823,18 +2106,40 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         reasons = Counter(reason for r in group for reason in r.get("compaction_reasons", []))
         return {
             "n": n,
+            "n_completed_ans": len(completed_ans),
             "errors": sum(r["error"] is not None for r in group),
             "invalid_json_count": sum(not r["extracted_valid_answer"] for r in group),
-            "superseded_forbidden_total": sum(r["normalized_forbidden_claims"] or 0 for r in group),
-            "unsupported_value_error_count": sum(
-                bool(r.get("unsupported_value_error")) for r in group
+            "unparseable_prose_count": sum(
+                r["error"] is None and not r["extracted_valid_answer"] for r in group
             ),
-            "final_ctx_recall_ans": sum(ctx_vals) / len(ctx_vals) if ctx_vals else None,
+            "ans_parsed_n": len(ans_parsed),
+            "ans_forbidden_total": ans_forbidden_total,
+            "unans_forbidden_total": unans_forbidden_total,
+            "superseded_forbidden_total": ans_forbidden_total,
+            "raw_text_forbidden_total": raw_text_forbidden_total,
+            "ans_unsupported_value_count": sum(
+                bool(r["unsupported_value_error"]) for r in ans_unsup_parsed
+            ),
+            "unans_unsupported_value_count": sum(
+                bool(r["unsupported_value_error"]) for r in unans_unsup_parsed
+            ),
+            "unsupported_value_error_count": sum(
+                bool(r["unsupported_value_error"]) for r in (*ans_unsup_parsed, *unans_unsup_parsed)
+            ),
+            "final_ctx_recall_ans": itt_ctx_ans,
+            "completed_ctx_recall_ans": completed_ctx_ans,
             "accepted_ctx_recall_ans": sum(acc_ctx_vals) / len(acc_ctx_vals)
             if acc_ctx_vals
             else None,
-            "tool_only_ctx_recall": sum(tool_ctx) / len(tool_ctx) if tool_ctx else None,
-            "cross_turn_ctx_recall": sum(xturn_ctx) / len(xturn_ctx) if xturn_ctx else None,
+            "any_accepted_ctx_recall_ans": sum(any_acc_ctx_vals) / len(any_acc_ctx_vals)
+            if any_acc_ctx_vals
+            else None,
+            "n_any_accepted_ans": len(any_acc_ans),
+            "round_acc_ctx": round_acc_ctx,
+            "round_acc_sem": round_acc_sem,
+            "n_acc_rounds": len(acc_rounds),
+            "tool_only_ctx_recall": tool_ctx_itt,
+            "cross_turn_ctx_recall": xturn_ctx_itt,
             "strict_correct_rate_ans": (sum(r["correct"] for r in ans) / len(ans) if ans else None),
             "final_sem_acc_ans": (
                 sum(r["semantic_correct"] for r in ans) / len(ans) if ans else None
@@ -1844,9 +2149,15 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 if all_acc_ans
                 else None
             ),
+            "any_accepted_sem_acc_ans": (
+                sum(r["semantic_correct"] for r in any_acc_ans) / len(any_acc_ans)
+                if any_acc_ans
+                else None
+            ),
             "abstention_accuracy": (
                 sum(bool(r["abstention_correct"]) for r in unans) / len(unans) if unans else None
             ),
+            "context_unassigned_recall": context_unassigned_recall,
             "all_accepted_rate": len(all_acc) / n if n else 0.0,
             "zero_compaction_sessions": sum(r["compactions_triggered"] == 0 for r in group),
             "lt2_compaction_sessions": sum(r["compactions_triggered"] < 2 for r in group),
@@ -1897,10 +2208,11 @@ def format_stage_c_markdown(summary: dict[str, Any], *, live: bool) -> str:
         "",
         "Real local/live rolling run." if live else "OFFLINE ZERO-COST CHECK (no LLM calls).",
         "",
-        "| Mode / Lang | n | Err | CtxRec | AccCtx | Tool-Only | Cross-Turn | "
-        "SemAcc | AccSem | Abst | Forb | Trig/Acc/Rej | LocSav | RealSav | NetInSav | NetTotSav |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-        ":---: | ---: | ---: | ---: | ---: |",
+        "| Mode / Lang | n | Err | Ctx(ITT) | RndAccCtx | Tool-Only | Cross-Turn | "
+        "SemAcc | RndAccSem | Abst | UnasCtx | Forb(ans) | Trig/Acc/Rej | "
+        "LocSav | RealSav | NetInSav |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+        ":---: | ---: | ---: | ---: |",
     ]
     for key, stats in summary["by_mode_language"].items():
         trig_str = (
@@ -1911,17 +2223,17 @@ def format_stage_c_markdown(summary: dict[str, Any], *, live: bool) -> str:
         lines.append(
             f"| {key} | {stats['n']} | {stats['errors']} | "
             f"{_fmt_pct(stats['final_ctx_recall_ans'])} | "
-            f"{_fmt_pct(stats['accepted_ctx_recall_ans'])} | "
+            f"{_fmt_pct(stats['round_acc_ctx'])} | "
             f"{_fmt_pct(stats['tool_only_ctx_recall'])} | "
             f"{_fmt_pct(stats['cross_turn_ctx_recall'])} | "
             f"{_fmt_pct(stats['final_sem_acc_ans'])} | "
-            f"{_fmt_pct(stats['accepted_sem_acc_ans'])} | "
+            f"{_fmt_pct(stats['round_acc_sem'])} | "
             f"{_fmt_pct(stats['abstention_accuracy'])} | "
-            f"{stats['superseded_forbidden_total']} | {trig_str} | "
+            f"{_fmt_pct(stats['context_unassigned_recall'])} | "
+            f"{stats['ans_forbidden_total']} | {trig_str} | "
             f"{stats['local_saved_ratio']:.1%} | "
             f"{_fmt_pct(stats['downstream_real_saved_ratio'])} | "
-            f"{_fmt_pct(stats['net_input_saved_ratio'])} | "
-            f"{_fmt_pct(stats['net_total_saved_ratio'])} |"
+            f"{_fmt_pct(stats['net_input_saved_ratio'])} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1975,6 +2287,11 @@ def run_stage_c(
     counter: TokenCounter | None = None,
     counter_preset: str = "qwen",
     ensure_alternating_roles: bool = False,
+    server_num_ctx: int | None = None,
+    cache_flush: Callable[[], None] | None = None,
+    pass2_cache_flush: Callable[[], None] | None = None,
+    two_pass: bool = False,
+    unload_summarizer: Callable[[], None] | None = None,
     output: Path | None = None,
     resume: bool = False,
     retry_errors: bool = False,
@@ -1982,6 +2299,7 @@ def run_stage_c(
     provenance_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     active_counter = counter or calibrated_script_counter(counter_preset)
+    kv_isolated = cache_flush is not None or pass2_cache_flush is not None
     sessions, labels = build_stage_c_suite(noise_blocks_per_round=noise_blocks_per_round)
     ds_sha = stage_c_fingerprint(sessions, labels)
     if limit is not None:
@@ -1998,6 +2316,7 @@ def run_stage_c(
         "noise_blocks_per_round": noise_blocks_per_round,
         "trigger_tokens": trigger_tokens,
         "counter_preset": counter_preset,
+        "kv_cache_isolated": kv_isolated,
         "summarizer_model": summarizer.name if summarizer is not None else None,
         "downstream_model": downstream.name if downstream is not None else None,
     }
@@ -2038,17 +2357,60 @@ def run_stage_c(
                 meta_file, json.dumps(meta_signature, ensure_ascii=False, indent=2) + "\n"
             )
 
+    pending: list[tuple[dict[str, Any], str]] = []
+    for idx, session in enumerate(selected):
+        shift = idx % len(modes)
+        rotated = modes[shift:] + modes[:shift]
+        for mode in rotated:
+            if (session["id"], mode) not in rows_by_key:
+                pending.append((session, mode))
+
     resuming_file = resume and checkpoint_file is not None and checkpoint_file.exists()
     open_mode = "a" if resuming_file else "x"
     stream = checkpoint_file.open(open_mode, encoding="utf-8") if checkpoint_file else None
     try:
-        for idx, session in enumerate(selected):
-            shift = idx % len(modes)
-            rotated = modes[shift:] + modes[:shift]
-            for mode in rotated:
-                key = (session["id"], mode)
-                if key in rows_by_key:
-                    continue
+        if two_pass:
+            # Pass 1: run all compaction/baseline contexts before loading downstream model.
+            p2_flush = pass2_cache_flush if pass2_cache_flush is not None else cache_flush
+            prepared_list: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for session, mode in pending:
+                if cache_flush is not None and mode in STAGE_C_LLM_MODES:
+                    cache_flush()
+                prepared = prepare_stage_c_session(
+                    session,
+                    mode,
+                    summarizer=summarizer,
+                    counter=active_counter,
+                    trigger_tokens=trigger_tokens,
+                    ensure_alternating_roles=ensure_alternating_roles,
+                    server_num_ctx=server_num_ctx,
+                )
+                prepared_list.append((session, prepared))
+            if unload_summarizer is not None:
+                unload_summarizer()
+            # Pass 2: batch downstream answers on cached contexts (eliminates VRAM thrashing).
+            for session, prepared in prepared_list:
+                if p2_flush is not None:
+                    p2_flush()
+                row = answer_stage_c_session(
+                    prepared,
+                    session,
+                    labels[session["id"]],
+                    downstream=downstream,
+                    counter=active_counter,
+                    server_num_ctx=server_num_ctx,
+                )
+                rows_by_key[(session["id"], prepared["mode"])] = row
+                if stream is not None:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        else:
+            for session, mode in pending:
+                if cache_flush is not None:
+                    cache_flush()
+                if pass2_cache_flush is not None and pass2_cache_flush is not cache_flush:
+                    pass2_cache_flush()
                 row = run_stage_c_session(
                     session,
                     labels[session["id"]],
@@ -2058,8 +2420,9 @@ def run_stage_c(
                     counter=active_counter,
                     trigger_tokens=trigger_tokens,
                     ensure_alternating_roles=ensure_alternating_roles,
+                    server_num_ctx=server_num_ctx,
                 )
-                rows_by_key[key] = row
+                rows_by_key[(session["id"], mode)] = row
                 if stream is not None:
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                     stream.flush()
@@ -2086,6 +2449,9 @@ def run_stage_c(
                 "trigger_tokens": trigger_tokens,
                 "counter_preset": counter_preset,
                 "ensure_alternating_roles": ensure_alternating_roles,
+                "server_num_ctx": server_num_ctx,
+                "kv_cache_isolated": kv_isolated,
+                "two_pass": two_pass,
                 "summarizer_model": summarizer.name if summarizer is not None else None,
                 "downstream_model": downstream.name if downstream is not None else None,
                 **(provenance_settings or {}),
@@ -2129,7 +2495,11 @@ def main(argv: list[str] | None = None) -> int:
         "--counter-preset",
         choices=tuple(sorted(CALIBRATED_CYRILLIC_PRESETS)),
         default="qwen",
-        help="Calibrated Cyrillic token counter preset matching the target model",
+        help="Calibrated 4-class Cyrillic token counter preset matching the target model",
+    )
+    parser.add_argument(
+        "--hf-tokenizer",
+        help="Optional cached Hugging Face tokenizer repo ID for exact local token counting",
     )
     parser.add_argument("--use-tiktoken", action="store_true", help="Use tiktoken o200k_base")
     parser.add_argument("--ensure-alternating-roles", action="store_true")
@@ -2137,21 +2507,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ollama-summarizer", help="Optional separate Ollama summarizer")
     parser.add_argument("--ollama-downstream", help="Optional separate Ollama downstream")
     parser.add_argument("--base-url", default="http://localhost:11434/v1")
+    parser.add_argument("--num-ctx", type=int, default=16384, help="Expected server num_ctx guard")
     parser.add_argument("--timeout", type=float, default=300.0, help="HTTP timeout in seconds")
     parser.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high"))
+    parser.add_argument("--two-pass", action="store_true", help="Run Pass 1 compaction then Pass 2")
+    parser.add_argument(
+        "--no-isolate-kv-cache",
+        action="store_true",
+        help="Disable per-(session,mode) KV-cache flush (not recommended for fair caching)",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
 
-    counter = (
-        tiktoken_counter("o200k_base")
-        if args.use_tiktoken
-        else calibrated_script_counter(args.counter_preset)
-    )
+    if args.hf_tokenizer:
+        counter: TokenCounter = hf_tokenizer_counter(args.hf_tokenizer)
+        counter_label = f"hf:{args.hf_tokenizer}"
+    elif args.use_tiktoken:
+        counter = tiktoken_counter("o200k_base")
+        counter_label = "tiktoken:o200k_base"
+    else:
+        counter = calibrated_script_counter(args.counter_preset)
+        counter_label = args.counter_preset
+
     prov_extra = {
         "reasoning_effort": args.reasoning_effort,
         "use_tiktoken": args.use_tiktoken,
+        "hf_tokenizer": args.hf_tokenizer,
         "timeout": args.timeout,
     }
 
@@ -2162,7 +2545,7 @@ def main(argv: list[str] | None = None) -> int:
             noise_blocks_per_round=args.noise_blocks,
             trigger_tokens=args.trigger_tokens,
             counter=counter,
-            counter_preset=args.counter_preset,
+            counter_preset=counter_label,
             output=args.output,
             resume=args.resume,
             retry_errors=args.retry_errors,
@@ -2195,8 +2578,9 @@ def main(argv: list[str] | None = None) -> int:
             summarizer=fake_sum,
             downstream=fake_down,
             counter=counter,
-            counter_preset=args.counter_preset,
+            counter_preset=counter_label,
             ensure_alternating_roles=args.ensure_alternating_roles,
+            two_pass=args.two_pass,
             output=args.output,
             resume=args.resume,
             retry_errors=args.retry_errors,
@@ -2230,6 +2614,21 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         reasoning_effort=args.reasoning_effort,
     )
+    use_two_pass = args.two_pass or (sum_name != down_name)
+    flush_sum: Callable[[], None] | None = None
+    flush_down: Callable[[], None] | None = None
+    if not args.no_isolate_kv_cache:
+        flush_sum = build_ollama_kv_flusher(args.base_url, sum_name, timeout=args.timeout)
+        flush_down = (
+            flush_sum
+            if sum_name == down_name
+            else build_ollama_kv_flusher(args.base_url, down_name, timeout=args.timeout)
+        )
+    unloader = (
+        (lambda: unload_ollama_model(args.base_url, sum_name))
+        if (use_two_pass and sum_name != down_name)
+        else None
+    )
     res = run_stage_c(
         modes=selected_modes,
         limit=args.limit,
@@ -2238,8 +2637,13 @@ def main(argv: list[str] | None = None) -> int:
         summarizer=summarizer,
         downstream=downstream,
         counter=counter,
-        counter_preset=args.counter_preset,
+        counter_preset=counter_label,
         ensure_alternating_roles=args.ensure_alternating_roles,
+        server_num_ctx=args.num_ctx,
+        cache_flush=flush_sum,
+        pass2_cache_flush=flush_down,
+        two_pass=use_two_pass,
+        unload_summarizer=unloader,
         output=args.output,
         resume=args.resume,
         retry_errors=args.retry_errors,
