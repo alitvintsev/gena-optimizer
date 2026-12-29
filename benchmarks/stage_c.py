@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import subprocess
 import time
@@ -55,7 +56,9 @@ from gena_optimizer.tokens import TokenCounter
 
 from .dataset import _EN_PREDICATE_STEMS, _RU_PREDICATE_STEMS, evaluate
 from .gate0 import (
+    Embedder,
     apply_bm25_select,
+    apply_dense_select,
     apply_head_tail,
     apply_observation_masking,
     apply_sliding_window,
@@ -97,6 +100,7 @@ STAGE_C_ZERO_MODES = (
     "observation_masking",
     "bm25_select",
 )
+STAGE_C_EMBED_MODES = ("dense_select",)
 STAGE_C_LLM_MODES = (
     "en_abs",
     "en_struct_rel",
@@ -104,16 +108,47 @@ STAGE_C_LLM_MODES = (
     "language_matched_rel",
     "language_matched_salience_rel",
 )
-STAGE_C_ALL_MODES = (*STAGE_C_ZERO_MODES, *STAGE_C_LLM_MODES)
+STAGE_C_ALL_MODES = (*STAGE_C_ZERO_MODES, *STAGE_C_EMBED_MODES, *STAGE_C_LLM_MODES)
+STAGE_C_NOISE_STYLES = ("telemetry", "prose")
 
 
 def hf_tokenizer_counter(repo_id: str, *, local_files_only: bool = True) -> TokenCounter:
-    """Return an exact token counter backed by a cached Hugging Face AutoTokenizer."""
+    """Return an exact token counter backed by a cached Hugging Face tokenizer.
+
+    Prefers direct ``tokenizer.json`` (``tokenizers``) and ``tokenizer.model``
+    (``sentencepiece``) loading to avoid ``AutoConfig`` schema issues and extra
+    protobuf dependencies, falling back to ``transformers.AutoTokenizer``.
+    """
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError as exc:  # pragma: no cover - optional research dependency
+        raise ImportError(
+            "huggingface_hub + tokenizers/sentencepiece are required for --hf-tokenizer"
+        ) from exc
+
+    try:
+        from tokenizers import Tokenizer
+
+        tok_json = hf_hub_download(repo_id, "tokenizer.json", local_files_only=local_files_only)
+        fast_tok = Tokenizer.from_file(tok_json)
+        return lambda text: len(fast_tok.encode(text, add_special_tokens=False).ids)
+    except Exception:
+        pass
+
+    try:
+        import sentencepiece as spm
+
+        tok_model = hf_hub_download(repo_id, "tokenizer.model", local_files_only=local_files_only)
+        sp_tok = spm.SentencePieceProcessor(model_file=tok_model)
+        return lambda text: len(sp_tok.encode(text, out_type=int))
+    except Exception:
+        pass
+
     try:
         from transformers import AutoTokenizer
     except ImportError as exc:  # pragma: no cover - optional research dependency
         raise ImportError(
-            "transformers is required for --hf-tokenizer; install transformers & sentencepiece"
+            "transformers is required for --hf-tokenizer fallback; install transformers"
         ) from exc
     tok = AutoTokenizer.from_pretrained(repo_id, local_files_only=local_files_only)
     return lambda text: len(tok.encode(text, add_special_tokens=False))
@@ -159,6 +194,48 @@ def unload_ollama_model(base_url: str, model_name: str, *, timeout: float = 30.0
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         resp.read()
+
+
+def build_ollama_embedder(
+    base_url: str, model_name: str, *, timeout: float = 120.0, batch_size: int = 32
+) -> Embedder:
+    """Return a batched local Ollama /api/embed callable for query-time dense retrieval."""
+    embed_url = f"{_ollama_root(base_url)}/api/embed"
+
+    def _embed(texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for idx in range(0, len(texts), batch_size):
+            batch = texts[idx : idx + batch_size]
+            payload = json.dumps({"model": model_name, "input": batch, "keep_alive": "30m"}).encode(
+                "utf-8"
+            )
+            req = urllib.request.Request(
+                embed_url, data=payload, headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            vecs = body.get("embeddings")
+            if not isinstance(vecs, list) or len(vecs) != len(batch):
+                raise ValueError(f"unexpected /api/embed response for {model_name}")
+            out.extend([float(x) for x in v] for v in vecs)
+        return out
+
+    return _embed
+
+
+def _offline_char_embedder(texts: list[str]) -> list[list[float]]:
+    """Deterministic zero-dependency bag-of-trigrams embedder for offline smoke-all tests."""
+    dim = 64
+    vectors: list[list[float]] = []
+    for text in texts:
+        vec = [0.0] * dim
+        low = text.casefold()
+        for idx in range(max(1, len(low) - 2)):
+            gram = low[idx : idx + 3]
+            bucket = int(hashlib.md5(gram.encode("utf-8")).hexdigest()[:8], 16) % dim
+            vec[bucket] += 1.0
+        vectors.append(vec)
+    return vectors
 
 
 def sublinear_summary_target(
@@ -452,12 +529,271 @@ _EN_NOISE_TEMPLATES: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 
+# 15 length-matched narrative prose noise templates per language (de-confound control:
+# identical turn structure & character length to telemetry, zero [TAG k=v] log syntax).
+_RU_PROSE_NOISE_TEMPLATES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "Открой обзорную заметку по организации внутреннего демо команды проекта {entity}.",
+        "Читаю заметку команды по формату пятничного демо проекта {entity}.",
+        "В протоколе рабочей встречи команды {entity} зафиксировали спокойный ход подготовки "
+        "к регулярному обзору: участники согласовали порядок выступлений, обновили описание "
+        "сценариев показа и договорились оставлять время на вопросы слушателей в конце.",
+        "По формату демо для {entity} договорённости подтверждены, срочных правок нет.",
+    ),
+    (
+        "Посмотри справочную записку об обучении новых стажёров в подразделении {entity}.",
+        "Открываю памятку по введению стажёров в рабочие процессы {entity}.",
+        "Вводное руководство для новых участников проекта {entity} включает карту офисных "
+        "переговорных, список профильных чатов и краткий обзор внутренних инструкций, чтобы "
+        "люди могли быстрее освоиться в первую рабочую неделю без лишней переписки.",
+        "Памятка для стажёров {entity} актуальна, дополнительных изменений не требуется.",
+    ),
+    (
+        "Проверь заметку дизайн-группы про единый стиль презентаций направления {entity}.",
+        "Загружаю рекомендации по оформлению презентаций для направления {entity}.",
+        "Дизайнеры обновили базовую подборку шрифтов, полей и светлых фонов для отчётных "
+        "слайдов проекта {entity}: единая сетка упрощает сборку ежемесячных обзоров и "
+        "убирает разнобой в заголовках, когда над колодой работают несколько авторов.",
+        "Шаблоны слайдов для {entity} приведены к общему виду, замечаний нет.",
+    ),
+    (
+        "Открой заметку редакции о наполнении внутреннего словаря терминов по {entity}.",
+        "Смотрю свежую редакцию корпоративного глоссария направления {entity}.",
+        "Редакционная группа собрала часто встречающиеся сокращения из рабочих переписок "
+        "вокруг проекта {entity} и добавила понятные пояснения для смежных отделов, чтобы "
+        "аналитики, инженеры и менеджеры трактовали термины одинаково.",
+        "Глоссарий по направлению {entity} обновлён, спорных формулировок не осталось.",
+    ),
+    (
+        "Прочти сводку хозяйственного отдела по обслуживанию переговорных зоны {entity}.",
+        "Открываю расписание плановых работ в офисной зоне проекта {entity}.",
+        "Административная служба согласовала раннее утреннее окно для профилактики систем "
+        "вентиляции и замены фильтров в крыле команды {entity}, поэтому дневные совещания "
+        "пройдут по обычному календарю без переноса броней и лишнего шума.",
+        "Хозяйственные работы в зоне {entity} не мешают рабочему расписанию.",
+    ),
+    (
+        "Проверь черновик еженедельного дайджеста новостей для смежных команд {entity}.",
+        "Загружаю черновик обзорного дайджеста по направлению {entity}.",
+        "Авторы рассылки разделили материал на короткую обзорную шапку для руководителей "
+        "и развёрнутую инженерную часть с заметками по доработкам в {entity}, чтобы каждый "
+        "читатель мог быстро найти нужный уровень подробности без лишнего чтения.",
+        "Структура дайджеста {entity} согласована, выпуск пойдёт по плану.",
+    ),
+    (
+        "Посмотри протокол обмена опытом по улучшению поиска в базе знаний {entity}.",
+        "Читаю заметку поддержки о навигации в справочной базе {entity}.",
+        "Специалисты поддержки предложили переименовать обзорные статьи вокруг {entity} "
+        "в понятном формате от симптома к действию и добавить тематические метки, чтобы "
+        "операторы находили типовые инструкции заметно быстрее при разборе обращений.",
+        "Рекомендации по базе знаний {entity} приняты к сведению без споров.",
+    ),
+    (
+        "Открой памятку по передаче дежурных смен на выходные в группе {entity}.",
+        "Смотрю свежую инструкцию по передаче смен команды {entity}.",
+        "Дежурные инженеры {entity} закрепили компактный порядок передачи открытых задач "
+        "вечером в пятницу: короткий список проверенных тем, активные наблюдения и контакты "
+        "коллег для подстраховки помогают избегать повторных расспросов в понедельник.",
+        "Порядок передачи смен в {entity} стабилен, уточнений не поступало.",
+    ),
+    (
+        "Проверь записку о подготовке выставочного стенда компании с примером {entity}.",
+        "Читаю чек-лист подготовки к профильной конференции для {entity}.",
+        "Организаторы поездки собрали дорожный комплект для стенда с упоминанием {entity}: "
+        "запасные переходники для проекторов, печатные бейджи и офлайн-копию презентации "
+        "на флешке проверили заранее на нескольких рабочих ноутбуках спикеров.",
+        "Материалы к конференции по {entity} готовы, накладок не ожидается.",
+    ),
+    (
+        "Посмотри обзор учебных практикумов для стажёров-аналитиков направления {entity}.",
+        "Открываю описание практических занятий для аналитиков {entity}.",
+        "Наставники дополнили программу обучения {entity} двумя спокойными упражнениями "
+        "по очистке выгрузок, проверке дубликатов и аккуратному оформлению таблиц перед "
+        "передачей сводок коллегам из продуктовых подразделений.",
+        "Учебный курс по направлению {entity} укомплектован и одобрен.",
+    ),
+    (
+        "Открой заметку про наведение порядка в кабельных стойках тестовой комнаты {entity}.",
+        "Читаю отчёт по маркировке стендового помещения проекта {entity}.",
+        "После переезда тестового стеллажа сотрудники {entity} заказали термоусадочные "
+        "бирки и составили наглядную схему коммутации, чтобы плановая перестановка блоков "
+        "занимала считанные минуты без ручного прослеживания каждого провода.",
+        "Маркировка тестового стеллажа {entity} завершена в рабочем порядке.",
+    ),
+    (
+        "Проверь заметку редакторов технического блога о будущих статьях команды {entity}.",
+        "Открываю редакционный план публикаций инженерного блога {entity}.",
+        "Редакция предложила начать цикл публикаций команды {entity} с практических очерков "
+        "о профилировании сборки, ускорении локальных тестов и аккуратной культуре ревью, "
+        "чтобы делиться инженерными привычками с внешним сообществом разработчиков.",
+        "План статей блога {entity} утверждён, ближайшие черновики в работе.",
+    ),
+    (
+        "Посмотри заметку администратора календаря о бронировании комнат отдела {entity}.",
+        "Загружаю памятку по бронированию переговорных для отдела {entity}.",
+        "Администраторы вернули автоматическую проверку пересечений в общем календаре "
+        "отдела {entity} и ограничили длительность повторяющихся встреч, чтобы свободные "
+        "комнаты не простаивали из-за забытых старых серий созвонов.",
+        "Календарь переговорных {entity} работает ровно, конфликтов броней нет.",
+    ),
+    (
+        "Открой отчёт о ретроспективе взаимодействия аналитиков и разработки {entity}.",
+        "Читаю итоги квартальной ретроспективы команды {entity}.",
+        "Участники ретроспективы {entity} отметили пользу коротких синхронизаций в середине "
+        "недели и договорились фиксировать основные вопросы в общей карточке до созвона, "
+        "чтобы обсуждение проходило предметно и завершалось вовремя.",
+        "Итоги ретроспективы {entity} приняты командой без возражений.",
+    ),
+    (
+        "Проверь обзорную записку про архивирование старых проектных папок {entity}.",
+        "Смотрю регламент уборки общих рабочих каталогов проекта {entity}.",
+        "Команда документооборота перенесла прошлогодние черновики презентаций {entity} "
+        "в отдельный архивный каталог с понятным оглавлением, оставив в корневой папке "
+        "только действующие справочные материалы для повседневной работы.",
+        "Общие папки проекта {entity} приведены в порядок, архив доступен.",
+    ),
+)
+
+_EN_PROSE_NOISE_TEMPLATES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "Open the planning memo on the weekly Friday demo format for team {entity}.",
+        "Reading the working note on Friday demo facilitation for {entity}.",
+        "During the planning sync for {entity}, contributors agreed to keep each demo concise "
+        "with a clear narrative arc, reserve dedicated time for open audience questions, and "
+        "move deeper architectural discussions into focused follow-up breakout sessions.",
+        "The Friday demo format for {entity} is aligned with no pending changes.",
+    ),
+    (
+        "Review the onboarding handbook note for new summer interns joining {entity}.",
+        "Fetching the intern welcome guide maintained by group {entity}.",
+        "The updated onboarding handbook for {entity} brings together the floor map, team "
+        "communication channels, and mentor introductions on the opening pages so new joiners "
+        "can orient themselves smoothly during their first week without extra back-and-forth.",
+        "Intern onboarding materials for {entity} are current and ready to share.",
+    ),
+    (
+        "Check the design note on unified slide templates for monthly updates in {entity}.",
+        "Loading visual layout guidance prepared for the {entity} deck series.",
+        "Designers published a single canonical slide template for {entity} featuring consistent "
+        "margins, clean light backgrounds, and legible typography so multiple contributors can "
+        "assemble quarterly review decks without visual drift across sections.",
+        "Slide template guidance for {entity} is finalized with no open comments.",
+    ),
+    (
+        "Inspect the editorial note on refreshing the shared acronym glossary for {entity}.",
+        "Reviewing the cross-functional glossary update around {entity}.",
+        "Editors gathered recurring shorthand terms from everyday discussions across {entity} "
+        "and wrote plain-language definitions with designated reviewers so engineering, product, "
+        "and partner operations teams interpret shared vocabulary consistently.",
+        "The shared glossary for {entity} is refreshed and approved for circulation.",
+    ),
+    (
+        "Check the facilities schedule for seasonal maintenance in the {entity} office wing.",
+        "Reading the building maintenance notice covering the {entity} floor.",
+        "Facilities coordinators arranged an early morning maintenance window for ventilation "
+        "checks and water filter replacements in the {entity} wing, keeping all daytime meeting "
+        "rooms undisturbed and preserving the regular team calendar.",
+        "Facilities work near {entity} causes no disruption to daily meetings.",
+    ),
+    (
+        "Look over the draft structure of the weekly newsletter for partner groups of {entity}.",
+        "Opening the newsletter editorial outline prepared for {entity}.",
+        "The editors split the weekly digest for {entity} into a brief executive overview at "
+        "the top followed by a deeper engineering section below, allowing busy readers to skim "
+        "highlights quickly while specialists inspect detailed technical stories.",
+        "The newsletter format for {entity} is settled and ready for publication.",
+    ),
+    (
+        "Read the support retrospective on improving knowledge-base browsing for {entity}.",
+        "Fetching support team recommendations on documentation titles for {entity}.",
+        "Support specialists recommended retitling troubleshooting guides for {entity} using a "
+        "clear symptom-to-action pattern with consistent topic labels so frontline agents locate "
+        "relevant walkthroughs faster during routine customer inquiries.",
+        "Knowledge-base organization notes for {entity} are logged without objections.",
+    ),
+    (
+        "Check the updated weekend shift-handoff etiquette guide for the {entity} rotation.",
+        "Reviewing the concise shift-handoff checklist used by {entity}.",
+        "Engineers on the {entity} rotation adopted a brief Friday afternoon handoff summary "
+        "covering recent checks, active follow-ups, and backup contacts so incoming teammates "
+        "pick up smoothly on Monday morning without repeating earlier triage steps.",
+        "Shift-handoff guidelines for {entity} remain clear and steady.",
+    ),
+    (
+        "Review the travel preparation checklist for the conference booth featuring {entity}.",
+        "Loading logistics notes for the upcoming industry booth showcasing {entity}.",
+        "Event coordinators assembled a compact travel kit for the {entity} booth containing "
+        "printed badges, spare display adapters, and an offline slide backup verified in advance "
+        "across every presenter laptop to ensure smooth stage transitions.",
+        "Conference booth logistics for {entity} are complete and verified.",
+    ),
+    (
+        "Open the curriculum overview for hands-on analyst training workshops in {entity}.",
+        "Reading the updated training lab syllabus for {entity} analysts.",
+        "Mentors added two practical exercises to the {entity} analyst track focusing on tidying "
+        "messy exports, deduplicating records, and validating summary tables carefully before "
+        "circulating analytical briefs to downstream product stakeholders.",
+        "The analyst workshop syllabus for {entity} is complete and approved.",
+    ),
+    (
+        "Check the lab-room housekeeping report on labeling staging racks for {entity}.",
+        "Reading the rack organization note from the {entity} hardware room.",
+        "Following the recent rack relocation, technicians in the {entity} room applied clean "
+        "heat-shrink labels and posted an updated port-mapping sheet so routine hardware swaps "
+        "take only minutes without tracing cables manually after reboots.",
+        "Staging rack labeling for {entity} is finished and documented.",
+    ),
+    (
+        "Review the engineering blog editorial calendar for upcoming essays from {entity}.",
+        "Opening the draft blog roadmap submitted by authors in {entity}.",
+        "Blog editors suggested kicking off the {entity} engineering series with practical "
+        "articles on build acceleration, local test ergonomics, and thoughtful code-review "
+        "habits that resonate well with the broader software engineering community.",
+        "The engineering blog roadmap for {entity} is agreed and underway.",
+    ),
+    (
+        "Check the calendar administrator note on room-booking rules for department {entity}.",
+        "Reading the shared room-reservation reminder sent to {entity}.",
+        "Workspace administrators restored automatic overlap checks in the {entity} room "
+        "calendar and introduced a sensible horizon on recurring bookings so shared conference "
+        "spaces stop sitting empty behind forgotten legacy invitations.",
+        "Conference room booking rules for {entity} are working smoothly.",
+    ),
+    (
+        "Read the quarterly retrospective summary on product-engineering alignment in {entity}.",
+        "Loading the retrospective takeaways compiled by team {entity}.",
+        "Team members in {entity} highlighted the value of brief mid-week check-ins and agreed "
+        "to collect open agenda points in a shared note beforehand so discussions remain focused "
+        "and wrap up comfortably inside the scheduled half-hour slot.",
+        "Retrospective action items for {entity} are settled with consensus.",
+    ),
+    (
+        "Inspect the workspace tidy-up memo on archiving legacy project folders for {entity}.",
+        "Opening the shared-drive housekeeping summary for {entity}.",
+        "Documentation stewards moved outdated presentation drafts from {entity} into a clearly "
+        "indexed archive folder while keeping only active reference guides at the root directory "
+        "for everyday lookup across collaborating teams.",
+        "Shared workspace folders for {entity} are tidy and well indexed.",
+    ),
+)
+
 
 def _make_noise_block(
-    language: str, entity: str, session_idx: int, round_idx: int, chunk_idx: int
+    language: str,
+    entity: str,
+    session_idx: int,
+    round_idx: int,
+    chunk_idx: int,
+    *,
+    noise_style: str = "telemetry",
 ) -> list[dict[str, str]]:
     """Build one realistic operational noise block from the 15-template pool (no clones)."""
-    pool = _RU_NOISE_TEMPLATES if language == "ru" else _EN_NOISE_TEMPLATES
+    if noise_style == "telemetry":
+        pool = _RU_NOISE_TEMPLATES if language == "ru" else _EN_NOISE_TEMPLATES
+    elif noise_style == "prose":
+        pool = _RU_PROSE_NOISE_TEMPLATES if language == "ru" else _EN_PROSE_NOISE_TEMPLATES
+    else:
+        raise ValueError(f"unknown noise_style: {noise_style!r}; valid={STAGE_C_NOISE_STYLES}")
     tpl_idx = (session_idx * 7 + (round_idx - 1) * 5 + (chunk_idx - 1)) % len(pool)
     u_tpl, a1_tpl, t_tpl, a2_tpl = pool[tpl_idx]
     fmt = {
@@ -1374,27 +1710,61 @@ def _build_session_specs() -> list[dict[str, Any]]:
 
 
 def build_stage_c_suite(
-    *, noise_blocks_per_round: int = 14
+    *,
+    noise_blocks_per_round: int = 14,
+    noise_style: str = "telemetry",
+    randomize_fact_position: bool = False,
+    position_seed: int = 2027,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Build 24 independent RU/EN multi-turn rolling sessions (12 RU + 12 EN, 3 rounds each).
 
     With ``noise_blocks_per_round=14``, each session spans ~170-174 messages (~4,300-6,500
     tokens across ``yandex``, ``gigachat``, ``qwen``, and ``o200k`` counters), triggering
     3 sequential rolling compactions at ``trigger_tokens=1200``.
+
+    Optional de-confound controls:
+    - ``noise_style="prose"`` swaps structured ``[TAG k=v]`` telemetry for length-matched
+      narrative prose noise (isolating structured telemetry crowding-out from pure dilution).
+    - ``randomize_fact_position=True`` places gold turns at deterministic stratified block
+      indices ``0 .. noise_blocks_per_round - 2`` (always older than ``keep_recent=4``).
     """
     if noise_blocks_per_round < 1:
         raise ValueError("noise_blocks_per_round must be at least 1")
+    if noise_style not in STAGE_C_NOISE_STYLES:
+        raise ValueError(f"unknown noise_style: {noise_style!r}; valid={STAGE_C_NOISE_STYLES}")
 
+    rng = random.Random(position_seed)
+    max_pos = max(0, noise_blocks_per_round - 2)
     sessions: list[dict[str, Any]] = []
     labels: dict[str, dict[str, Any]] = {}
     for s_idx, spec in enumerate(_build_session_specs()):
         rounds: list[list[dict[str, str]]] = []
+        gold_positions: dict[int, int] = {}
         for r_idx, key in ((1, "round1_turns"), (2, "round2_turns"), (3, "round3_turns")):
-            block = list(spec[key])
-            for c_idx in range(1, noise_blocks_per_round + 1):
-                block.extend(
-                    _make_noise_block(spec["language"], spec["entity"], s_idx, r_idx, c_idx)
+            noise_blocks = [
+                _make_noise_block(
+                    spec["language"],
+                    spec["entity"],
+                    s_idx,
+                    r_idx,
+                    c_idx,
+                    noise_style=noise_style,
                 )
+                for c_idx in range(1, noise_blocks_per_round + 1)
+            ]
+            gold_turns = list(spec[key])
+            if gold_turns:
+                insert_idx = rng.randint(0, max_pos) if randomize_fact_position else 0
+                gold_positions[r_idx] = insert_idx
+                block: list[dict[str, str]] = []
+                for b_idx, nb in enumerate(noise_blocks):
+                    if b_idx == insert_idx:
+                        block.extend(gold_turns)
+                    block.extend(nb)
+                if insert_idx >= len(noise_blocks):
+                    block.extend(gold_turns)
+            else:
+                block = [msg for nb in noise_blocks for msg in nb]
             rounds.append(block)
         gold_round = max(
             (
@@ -1404,19 +1774,20 @@ def build_stage_c_suite(
             ),
             default=1,
         )
-        sessions.append(
-            {
-                "id": spec["id"],
-                "language": spec["language"],
-                "category": spec["category"],
-                "fact_source": spec["fact_source"],
-                "gold_intro_round": gold_round,
-                "entity": spec["entity"],
-                "unanswerable": bool(spec["unanswerable"]),
-                "rounds": rounds,
-                "question": spec["question"],
-            }
-        )
+        session_entry: dict[str, Any] = {
+            "id": spec["id"],
+            "language": spec["language"],
+            "category": spec["category"],
+            "fact_source": spec["fact_source"],
+            "gold_intro_round": gold_round,
+            "entity": spec["entity"],
+            "unanswerable": bool(spec["unanswerable"]),
+            "rounds": rounds,
+            "question": spec["question"],
+        }
+        if randomize_fact_position:
+            session_entry["gold_block_position"] = gold_positions.get(gold_round, 0)
+        sessions.append(session_entry)
         custom_patterns: dict[str, str] = spec.get("context_patterns", {})
         labels[spec["id"]] = {
             "id": spec["id"],
@@ -1508,6 +1879,7 @@ def prepare_stage_c_session(
     *,
     summarizer: MeteredModel | None,
     counter: TokenCounter,
+    embedder: Embedder | None = None,
     trigger_tokens: int = 1200,
     keep_recent: int = 4,
     abs_max_tokens: int = 256,
@@ -1526,6 +1898,7 @@ def prepare_stage_c_session(
     rolling: list[Message] = [Message("system", sys_prompt)]
     raw_history: list[Message] = [Message("system", sys_prompt)]
     gold_intro = int(session.get("gold_intro_round", 1))
+    embed_cache: dict[str, list[float]] = {}
 
     compactions_triggered = 0
     compactions_accepted = 0
@@ -1552,8 +1925,8 @@ def prepare_stage_c_session(
             r_target: int | None = None
             r_api_cap: int | None = None
 
-            if mode in {"original", "bm25_select"}:
-                # bm25_select retrieves non-destructively from raw_history at query time below.
+            if mode in {"original", "bm25_select", "dense_select"}:
+                # Query-time retrieval modes select non-destructively from raw_history below.
                 pass
             elif mode == "sliding_window":
                 if tokens_before_round > trigger_tokens:
@@ -1654,7 +2027,7 @@ def prepare_stage_c_session(
             if error is not None:
                 break
 
-            # Build query-time probe; bm25_select retrieves from immutable raw_history (no leak).
+            # Build query-time probe; retrieval modes select from immutable raw_history (no leak).
             if mode == "bm25_select":
                 raw_probe_now = [*raw_history, Message("user", session["question"])]
                 if tokens_before_round > trigger_tokens:
@@ -1666,6 +2039,25 @@ def prepare_stage_c_session(
                         preserve_tool_pairs=True,
                     )
                     r_comp_status, r_comp_reason = "accepted", "bm25_select"
+                else:
+                    round_probe = raw_probe_now
+                    r_comp_status, r_comp_reason = "not_triggered", "below_threshold"
+                tokens_after_round = count_message_tokens(round_probe[:-1], counter)
+            elif mode == "dense_select":
+                if embedder is None:
+                    raise ValueError("mode 'dense_select' requires an embedder callable")
+                raw_probe_now = [*raw_history, Message("user", session["question"])]
+                if tokens_before_round > trigger_tokens:
+                    round_probe = apply_dense_select(
+                        raw_probe_now,
+                        embedder=embedder,
+                        keep_recent=keep_recent + 1,
+                        budget_ratio=0.35,
+                        counter=counter,
+                        preserve_tool_pairs=True,
+                        embed_cache=embed_cache,
+                    )
+                    r_comp_status, r_comp_reason = "accepted", "dense_select"
                 else:
                     round_probe = raw_probe_now
                     r_comp_status, r_comp_reason = "not_triggered", "below_threshold"
@@ -1866,7 +2258,7 @@ def answer_stage_c_session(
         "gold_intro_round": gold_intro,
         "unanswerable": session["unanswerable"],
         "mode": mode,
-        "query_aware": mode == "bm25_select",
+        "query_aware": mode in {"bm25_select", "dense_select"},
         "oracle_query": False,
         "error": error,
         "raw_final_tokens": raw_final_tokens,
@@ -1897,6 +2289,7 @@ def run_stage_c_session(
     summarizer: MeteredModel | None,
     downstream: MeteredModel | None,
     counter: TokenCounter,
+    embedder: Embedder | None = None,
     trigger_tokens: int = 1200,
     keep_recent: int = 4,
     abs_max_tokens: int = 256,
@@ -1912,6 +2305,7 @@ def run_stage_c_session(
         mode,
         summarizer=summarizer,
         counter=counter,
+        embedder=embedder,
         trigger_tokens=trigger_tokens,
         keep_recent=keep_recent,
         abs_max_tokens=abs_max_tokens,
@@ -2281,9 +2675,13 @@ def run_stage_c(
     modes: tuple[str, ...] = STAGE_C_ZERO_MODES,
     limit: int | None = None,
     noise_blocks_per_round: int = 14,
+    noise_style: str = "telemetry",
+    randomize_fact_position: bool = False,
+    position_seed: int = 2027,
     trigger_tokens: int = 1200,
     summarizer: MeteredModel | None = None,
     downstream: MeteredModel | None = None,
+    embedder: Embedder | None = None,
     counter: TokenCounter | None = None,
     counter_preset: str = "qwen",
     ensure_alternating_roles: bool = False,
@@ -2291,6 +2689,7 @@ def run_stage_c(
     cache_flush: Callable[[], None] | None = None,
     pass2_cache_flush: Callable[[], None] | None = None,
     two_pass: bool = False,
+    unload_embedder: Callable[[], None] | None = None,
     unload_summarizer: Callable[[], None] | None = None,
     output: Path | None = None,
     resume: bool = False,
@@ -2300,7 +2699,12 @@ def run_stage_c(
 ) -> dict[str, Any]:
     active_counter = counter or calibrated_script_counter(counter_preset)
     kv_isolated = cache_flush is not None or pass2_cache_flush is not None
-    sessions, labels = build_stage_c_suite(noise_blocks_per_round=noise_blocks_per_round)
+    sessions, labels = build_stage_c_suite(
+        noise_blocks_per_round=noise_blocks_per_round,
+        noise_style=noise_style,
+        randomize_fact_position=randomize_fact_position,
+        position_seed=position_seed,
+    )
     ds_sha = stage_c_fingerprint(sessions, labels)
     if limit is not None:
         if limit <= 0:
@@ -2314,6 +2718,8 @@ def run_stage_c(
         "dataset_sha256": ds_sha,
         "live": live,
         "noise_blocks_per_round": noise_blocks_per_round,
+        "noise_style": noise_style,
+        "randomize_fact_position": randomize_fact_position,
         "trigger_tokens": trigger_tokens,
         "counter_preset": counter_preset,
         "kv_cache_isolated": kv_isolated,
@@ -2370,37 +2776,53 @@ def run_stage_c(
     stream = checkpoint_file.open(open_mode, encoding="utf-8") if checkpoint_file else None
     try:
         if two_pass:
-            # Pass 1: run all compaction/baseline contexts before loading downstream model.
+            # Pass 1a: run dense_select first (only embedder in VRAM), then unload embedder.
+            # Pass 1b: run remaining compaction/baseline contexts (only summarizer in VRAM).
             p2_flush = pass2_cache_flush if pass2_cache_flush is not None else cache_flush
-            prepared_list: list[tuple[dict[str, Any], dict[str, Any]]] = []
-            for session, mode in pending:
-                if cache_flush is not None and mode in STAGE_C_LLM_MODES:
-                    cache_flush()
-                prepared = prepare_stage_c_session(
+            prepared_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            embed_items = [(s, m) for s, m in pending if m in STAGE_C_EMBED_MODES]
+            other_items = [(s, m) for s, m in pending if m not in STAGE_C_EMBED_MODES]
+            for session, mode in embed_items:
+                prepared_by_key[(session["id"], mode)] = prepare_stage_c_session(
                     session,
                     mode,
                     summarizer=summarizer,
                     counter=active_counter,
+                    embedder=embedder,
                     trigger_tokens=trigger_tokens,
                     ensure_alternating_roles=ensure_alternating_roles,
                     server_num_ctx=server_num_ctx,
                 )
-                prepared_list.append((session, prepared))
+            if embed_items and unload_embedder is not None:
+                unload_embedder()
+            for session, mode in other_items:
+                if cache_flush is not None and mode in STAGE_C_LLM_MODES:
+                    cache_flush()
+                prepared_by_key[(session["id"], mode)] = prepare_stage_c_session(
+                    session,
+                    mode,
+                    summarizer=summarizer,
+                    counter=active_counter,
+                    embedder=embedder,
+                    trigger_tokens=trigger_tokens,
+                    ensure_alternating_roles=ensure_alternating_roles,
+                    server_num_ctx=server_num_ctx,
+                )
             if unload_summarizer is not None:
                 unload_summarizer()
-            # Pass 2: batch downstream answers on cached contexts (eliminates VRAM thrashing).
-            for session, prepared in prepared_list:
+            # Pass 2: batch downstream answers in exact rotated order with isolated KV flushes.
+            for session, mode in pending:
                 if p2_flush is not None:
                     p2_flush()
                 row = answer_stage_c_session(
-                    prepared,
+                    prepared_by_key[(session["id"], mode)],
                     session,
                     labels[session["id"]],
                     downstream=downstream,
                     counter=active_counter,
                     server_num_ctx=server_num_ctx,
                 )
-                rows_by_key[(session["id"], prepared["mode"])] = row
+                rows_by_key[(session["id"], mode)] = row
                 if stream is not None:
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                     stream.flush()
@@ -2418,6 +2840,7 @@ def run_stage_c(
                     summarizer=summarizer,
                     downstream=downstream,
                     counter=active_counter,
+                    embedder=embedder,
                     trigger_tokens=trigger_tokens,
                     ensure_alternating_roles=ensure_alternating_roles,
                     server_num_ctx=server_num_ctx,
@@ -2446,6 +2869,9 @@ def run_stage_c(
             modes=modes,
             settings={
                 "noise_blocks_per_round": noise_blocks_per_round,
+                "noise_style": noise_style,
+                "randomize_fact_position": randomize_fact_position,
+                "position_seed": position_seed if randomize_fact_position else None,
                 "trigger_tokens": trigger_tokens,
                 "counter_preset": counter_preset,
                 "ensure_alternating_roles": ensure_alternating_roles,
@@ -2485,6 +2911,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--limit", type=int, help="Balanced RU/EN session limit (max 24)")
     parser.add_argument("--noise-blocks", type=int, default=14, help="Noise blocks per round")
+    parser.add_argument(
+        "--noise-style",
+        choices=STAGE_C_NOISE_STYLES,
+        default="telemetry",
+        help="Operational noise style: structured telemetry logs or length-matched prose",
+    )
+    parser.add_argument(
+        "--randomize-fact-position",
+        action="store_true",
+        help="Randomize gold fact block index across older positions inside its intro round",
+    )
+    parser.add_argument("--position-seed", type=int, default=2027)
     parser.add_argument("--trigger-tokens", type=int, default=1200, help="Rolling trigger tokens")
     parser.add_argument(
         "--modes",
@@ -2506,6 +2944,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ollama-model", help="Local Ollama model for both roles")
     parser.add_argument("--ollama-summarizer", help="Optional separate Ollama summarizer")
     parser.add_argument("--ollama-downstream", help="Optional separate Ollama downstream")
+    parser.add_argument(
+        "--ollama-embedder",
+        help="Optional Ollama embedding model (e.g. qwen3-embedding:4b) for dense_select",
+    )
     parser.add_argument("--base-url", default="http://localhost:11434/v1")
     parser.add_argument("--num-ctx", type=int, default=16384, help="Expected server num_ctx guard")
     parser.add_argument("--timeout", type=float, default=300.0, help="HTTP timeout in seconds")
@@ -2535,6 +2977,7 @@ def main(argv: list[str] | None = None) -> int:
         "reasoning_effort": args.reasoning_effort,
         "use_tiktoken": args.use_tiktoken,
         "hf_tokenizer": args.hf_tokenizer,
+        "ollama_embedder": args.ollama_embedder,
         "timeout": args.timeout,
     }
 
@@ -2543,6 +2986,9 @@ def main(argv: list[str] | None = None) -> int:
             modes=STAGE_C_ZERO_MODES,
             limit=args.limit,
             noise_blocks_per_round=args.noise_blocks,
+            noise_style=args.noise_style,
+            randomize_fact_position=args.randomize_fact_position,
+            position_seed=args.position_seed,
             trigger_tokens=args.trigger_tokens,
             counter=counter,
             counter_preset=counter_label,
@@ -2574,9 +3020,13 @@ def main(argv: list[str] | None = None) -> int:
             modes=selected_modes,
             limit=args.limit or 4,
             noise_blocks_per_round=args.noise_blocks,
+            noise_style=args.noise_style,
+            randomize_fact_position=args.randomize_fact_position,
+            position_seed=args.position_seed,
             trigger_tokens=args.trigger_tokens,
             summarizer=fake_sum,
             downstream=fake_down,
+            embedder=_offline_char_embedder,
             counter=counter,
             counter_preset=counter_label,
             ensure_alternating_roles=args.ensure_alternating_roles,
@@ -2598,6 +3048,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "live-ollama requires --ollama-model or both --ollama-summarizer/--ollama-downstream"
         )
+    if "dense_select" in selected_modes and not args.ollama_embedder:
+        parser.error("mode 'dense_select' requires --ollama-embedder (e.g. qwen3-embedding:4b)")
+    embedder = (
+        build_ollama_embedder(args.base_url, args.ollama_embedder, timeout=args.timeout)
+        if args.ollama_embedder
+        else None
+    )
     summarizer = build_ollama_model(
         sum_name,
         counter=counter,
@@ -2614,7 +3071,8 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         reasoning_effort=args.reasoning_effort,
     )
-    use_two_pass = args.two_pass or (sum_name != down_name)
+    has_embed = "dense_select" in selected_modes and embedder is not None
+    use_two_pass = args.two_pass or (sum_name != down_name) or has_embed
     flush_sum: Callable[[], None] | None = None
     flush_down: Callable[[], None] | None = None
     if not args.no_isolate_kv_cache:
@@ -2624,6 +3082,9 @@ def main(argv: list[str] | None = None) -> int:
             if sum_name == down_name
             else build_ollama_kv_flusher(args.base_url, down_name, timeout=args.timeout)
         )
+    unload_embed = (
+        (lambda: unload_ollama_model(args.base_url, args.ollama_embedder)) if has_embed else None
+    )
     unloader = (
         (lambda: unload_ollama_model(args.base_url, sum_name))
         if (use_two_pass and sum_name != down_name)
@@ -2633,9 +3094,13 @@ def main(argv: list[str] | None = None) -> int:
         modes=selected_modes,
         limit=args.limit,
         noise_blocks_per_round=args.noise_blocks,
+        noise_style=args.noise_style,
+        randomize_fact_position=args.randomize_fact_position,
+        position_seed=args.position_seed,
         trigger_tokens=args.trigger_tokens,
         summarizer=summarizer,
         downstream=downstream,
+        embedder=embedder,
         counter=counter,
         counter_preset=counter_label,
         ensure_alternating_roles=args.ensure_alternating_roles,
@@ -2643,6 +3108,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_flush=flush_sum,
         pass2_cache_flush=flush_down,
         two_pass=use_two_pass,
+        unload_embedder=unload_embed,
         unload_summarizer=unloader,
         output=args.output,
         resume=args.resume,

@@ -8,7 +8,7 @@ from collections import Counter
 
 import pytest
 from benchmarks.dataset import evaluate
-from benchmarks.gate0 import build_gate0_suite
+from benchmarks.gate0 import apply_dense_select, build_gate0_suite
 from benchmarks.metering import MeteredModel
 from benchmarks.stage_c import (
     COMPACT_EN_SALIENCE_INSTRUCTIONS,
@@ -16,6 +16,7 @@ from benchmarks.stage_c import (
     STAGE_C_ALL_MODES,
     STAGE_C_ZERO_MODES,
     _default_context_pattern,
+    _offline_char_embedder,
     _select_stage_c_stratified,
     build_stage_c_suite,
     main,
@@ -640,3 +641,155 @@ def test_phase0_two_pass_equivalence_kv_isolation_and_salience_mode():
     assert pass2_events.count("flush_down") == 6
     assert res_2p["provenance"]["settings"]["kv_cache_isolated"] is True
     assert res_2p["provenance"]["settings"]["two_pass"] is True
+
+
+def test_p1_dense_select_budget_tool_pairs_cache_and_2pass_unload():
+    # 1. Tool-pair preservation & embedding cache deduplication.
+    msgs = [
+        Message("system", "sys"),
+        Message("user", "noise alpha " * 20),
+        Message("assistant", "calling tool"),
+        Message("tool", "GOLD_SPEC voltage 24.60 V"),
+        Message("user", "noise beta " * 20),
+        Message("assistant", "ack"),
+        Message("user", "recent turn"),
+        Message("assistant", "recent ack"),
+        Message("user", "What is GOLD_SPEC voltage?"),
+    ]
+    embed_calls: list[list[str]] = []
+
+    def mock_embed(texts: list[str]) -> list[list[float]]:
+        embed_calls.append(list(texts))
+        return [[1.0, 0.0] if "GOLD_SPEC" in t else [0.0, 1.0] for t in texts]
+
+    cache: dict[str, list[float]] = {}
+    selected = apply_dense_select(
+        msgs,
+        embedder=mock_embed,
+        keep_recent=3,
+        budget_ratio=0.35,
+        preserve_tool_pairs=True,
+        embed_cache=cache,
+    )
+    roles_contents = [(m.role, m.content) for m in selected]
+    assert ("assistant", "calling tool") in roles_contents
+    assert ("tool", "GOLD_SPEC voltage 24.60 V") in roles_contents
+    assert len(embed_calls) == 1
+    # Second call with same cache makes zero new embedder calls.
+    apply_dense_select(
+        msgs,
+        embedder=mock_embed,
+        keep_recent=3,
+        budget_ratio=0.35,
+        preserve_tool_pairs=True,
+        embed_cache=cache,
+    )
+    assert len(embed_calls) == 1
+
+    # 2. Strict 3-stage 2-pass VRAM order: embed -> unload_embed -> sum -> unload_sum -> down.
+    counter = calibrated_script_counter("yandex")
+    events: list[str] = []
+
+    def tracked_embed(texts: list[str]) -> list[list[float]]:
+        events.append("embed")
+        return _offline_char_embedder(texts)
+
+    res = run_stage_c(
+        modes=("dense_select", "language_matched_rel"),
+        limit=2,
+        noise_blocks_per_round=14,
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: events.append("sum") or "Short summary."),
+            name="sum-m",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: events.append("down") or "{}"),
+            name="down-m",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        embedder=tracked_embed,
+        counter=counter,
+        counter_preset="yandex",
+        cache_flush=lambda: events.append("flush_sum"),
+        pass2_cache_flush=lambda: events.append("flush_down"),
+        two_pass=True,
+        unload_embedder=lambda: events.append("unload_embed"),
+        unload_summarizer=lambda: events.append("unload_sum"),
+    )
+    ue_idx = events.index("unload_embed")
+    us_idx = events.index("unload_sum")
+    assert events.count("unload_embed") == 1
+    assert events.count("unload_sum") == 1
+    assert ue_idx < us_idx
+    assert set(events[:ue_idx]) == {"embed"}
+    assert "embed" not in events[ue_idx + 1 :]
+    assert "down" not in events[:us_idx]
+    assert "sum" not in events[us_idx + 1 :]
+    assert "dense_select/ru" in res["summary"]["by_mode_language"]
+
+    # CLI requires --ollama-embedder when dense_select is requested in live-ollama.
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "live-ollama",
+                "--limit",
+                "2",
+                "--ollama-model",
+                "gigachat31-10b-16k",
+                "--modes",
+                "dense_select",
+            ]
+        )
+    assert exc.value.code == 2
+
+
+def test_p1_prose_noise_and_randomized_fact_position_deconfound():
+    tele_sess, _ = build_stage_c_suite(noise_blocks_per_round=14, noise_style="telemetry")
+    prose_sess, _ = build_stage_c_suite(
+        noise_blocks_per_round=14,
+        noise_style="prose",
+        randomize_fact_position=True,
+        position_seed=2027,
+    )
+    assert len(prose_sess) == 24
+    # Length-matched narrative prose (~within 15% of telemetry) with zero [TAG k=v] log headers.
+    tele_chars = sum(len(m["content"]) for s in tele_sess for r in s["rounds"] for m in r)
+    prose_chars = sum(len(m["content"]) for s in prose_sess for r in s["rounds"] for m in r)
+    assert 0.85 <= prose_chars / tele_chars <= 1.15
+    assert all(
+        "[CI_BUILD" not in m["content"] and "[KAFKA_LAG" not in m["content"]
+        for s in prose_sess
+        for r in s["rounds"]
+        for m in r
+    )
+    # Fact positions are deterministically randomized across older blocks (never in keep_recent).
+    positions = [s["gold_block_position"] for s in prose_sess]
+    assert len(set(positions)) >= 6
+    assert min(positions) >= 0 and max(positions) <= 12
+    prose_sess_repeat, _ = build_stage_c_suite(
+        noise_blocks_per_round=14,
+        noise_style="prose",
+        randomize_fact_position=True,
+        position_seed=2027,
+    )
+    assert [s["gold_block_position"] for s in prose_sess_repeat] == positions
+
+    # Zero-baselines on prose + randomized positions keep 0% sliding_window leak and 0% UnasCtx FP.
+    res = run_stage_c(
+        modes=STAGE_C_ZERO_MODES,
+        noise_blocks_per_round=14,
+        noise_style="prose",
+        randomize_fact_position=True,
+        counter_preset="qwen",
+    )
+    by_ml = res["summary"]["by_mode_language"]
+    for lang in ("ru", "en"):
+        assert by_ml[f"original/{lang}"]["final_ctx_recall_ans"] == pytest.approx(1.0)
+        assert by_ml[f"original/{lang}"]["context_unassigned_recall"] == pytest.approx(1.0)
+        assert by_ml[f"sliding_window/{lang}"]["final_ctx_recall_ans"] == pytest.approx(0.0)
+        assert by_ml[f"sliding_window/{lang}"]["context_unassigned_recall"] == pytest.approx(0.0)
+        assert by_ml[f"observation_masking/{lang}"]["tool_only_ctx_recall"] == pytest.approx(0.0)
+        assert by_ml[f"observation_masking/{lang}"]["cross_turn_ctx_recall"] == pytest.approx(1.0)

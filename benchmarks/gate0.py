@@ -28,6 +28,7 @@ import re
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1000,6 +1001,78 @@ def apply_bm25_select(
             denom = tf[q] + k1 * (1.0 - b + b * dl / max(1.0, avgdl))
             score += idf * (tf[q] * (k1 + 1.0)) / max(1e-9, denom)
         scored.append((score, idx))
+
+    older_budget = max(1, round(count_message_tokens(older, counter) * budget_ratio))
+    chosen_indices: set[int] = set()
+    used = 0
+    for _, idx in sorted(scored, key=lambda item: (-item[0], item[1])):
+        add_group = [idx]
+        if (
+            preserve_tool_pairs
+            and older[idx].role == "tool"
+            and idx > 0
+            and older[idx - 1].role == "assistant"
+            and (idx - 1) not in chosen_indices
+        ):
+            add_group = [idx - 1, idx]
+        group_tok = sum(counter(older[i].content) + 4 for i in add_group if i not in chosen_indices)
+        if chosen_indices and used + group_tok > older_budget:
+            continue
+        for i in add_group:
+            if i not in chosen_indices:
+                chosen_indices.add(i)
+        used += group_tok
+    selected = [older[idx] for idx in sorted(chosen_indices)]
+    return [*system, *selected, *recent]
+
+
+Embedder = Callable[[list[str]], list[list[float]]]
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def apply_dense_select(
+    messages: list[Message],
+    *,
+    embedder: Embedder,
+    keep_recent: int = 3,
+    budget_ratio: float = 0.35,
+    counter: TokenCounter = script_aware_token_count,
+    preserve_tool_pairs: bool = False,
+    embed_cache: dict[str, list[float]] | None = None,
+) -> list[Message]:
+    """Query-time dense retrieval comparator: select older turns by cosine similarity vs query."""
+    system = [m for m in messages if m.role == "system"]
+    dialogue = [m for m in messages if m.role != "system"]
+    split = max(0, len(dialogue) - keep_recent)
+    older, recent = dialogue[:split], dialogue[split:]
+    if not older:
+        return messages
+
+    cache = embed_cache if embed_cache is not None else {}
+    query_text = recent[-1].content
+    needed: list[str] = []
+    seen_needed: set[str] = set()
+    for text in (query_text, *(m.content for m in older)):
+        if text not in cache and text not in seen_needed:
+            needed.append(text)
+            seen_needed.add(text)
+    if needed:
+        vectors = embedder(needed)
+        if len(vectors) != len(needed):
+            raise ValueError(f"embedder returned {len(vectors)} vectors for {len(needed)} inputs")
+        for text, vec in zip(needed, vectors, strict=True):
+            cache[text] = vec
+
+    query_vec = cache[query_text]
+    scored = [(_cosine_similarity(query_vec, cache[m.content]), idx) for idx, m in enumerate(older)]
 
     older_budget = max(1, round(count_message_tokens(older, counter) * budget_ratio))
     chosen_indices: set[int] = set()
