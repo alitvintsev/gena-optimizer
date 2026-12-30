@@ -4,7 +4,7 @@
 > Updated at every Decision Gate. Every phase enforces strict Git commit provenance,
 > zero dev→test leakage, deterministic Python statistics, and full-cost accounting.
 
-**Status as of 2026-12-30:** Stage A & Stage B (`Gate 0 v2`, 1,080 live scenarios, `c452c8e`) **DONE**; **Phase 0 (blocking harness, scorer, 4-class/HF counter, KV-cache isolation & 2-pass fixes) DONE** (`270/270 pytest`, `ruff`/`mypy` 0 errors). Next active step: **Phase 1 — P1.1 Local De-Confound Preflight (`$0` local-first)**.
+**Status as of 2026-12-30:** Stage A, Stage B (`c452c8e`), **Phase 0 (`8701fb0`)**, and **Phase 1 P1.1 3-Family Local De-Confound (`aca3ef2`, 216 clean live rows across `GigaChat3.1-10B`, `YandexGPT-5-Lite-8B`, `Qwen3.5-9B` + `qwen3-embedding:4b`, `0` errors)** **DONE**. Next active step: **P1.2 20-sample Scorer Calibration Pilot → Decision Gate 1 (lock minimal Stage D protocol + CODI & CRAC 2027 RQ)**.
 
 ---
 
@@ -60,12 +60,13 @@
 ### Phase 1: Diagnostic Dev Run, Crowding-Out De-Confound & Local-First Scaling (2027-01-06 – 2027-01-22)
 *Freeze current `Stage C v2` (`n=24`) strictly as **Dev / Diagnostic Suite** (never report as final held-out test). **Budget order:** maximize all `$0` local runs first across Phases 1–2, then run targeted paid frontier API strengthening (`~$3–$5` on `DeepSeek-V3` / `GPT-4o-mini`) after local protocols are locked to eliminate scale-only limitations.*
 
-- [ ] **P1.1 Local De-Confound Preflight (`$0`, `n=12 = 6 RU + 6 EN`, 3 local 16k models):**
-  Compare `original`, `qwen3-embedding:4b` (query-time dense retrieval, matched token budget), `en_struct_rel`, `language_matched_rel` (exact/4-class token budget), and **`language_matched_salience_rel`** (1–2 sentence salience directive prioritizing specifications/IDs/rules/updates over nominal telemetry—zero new code), plus a mini-control with matched-length prose noise and randomized fact positions.
-- [ ] **P1.2 Early Scorer Calibration Pilot (`$0`, `n=20` stratified RU/EN summaries & answers):**
-  Check for systematic morphology/exception blind spots before scaling Phase 2.
-- [ ] **P1.3 Frontier / Large-Model Scale Strengthening (deferred until local Phase 1/2 protocol is locked; `~$3–$5` total API or free Colab/Kaggle `Qwen-32B`):**
-  Run `DeepSeek-V3` (671B) + `GPT-4o-mini` on Gate 0 v2 (4 core modes) and final held-out `Stage C-eval` / `RUMBA` slices (4 core modes) to verify that drift, fertility truncation, and rolling state loss persist beyond Q4 ≤10B local models and eliminate scale-only Limitations.
+- [x] **P1.1 Local De-Confound Preflight (`$0`, 216 clean live rows, `0` errors, Ollama `0.40.25`, exact HF tokenizers, 3 local 16k models + `qwen3-embedding:4b`):**
+  - Completed paired telemetry (`gigachat31-10b-16k` `n=12`, `yandexgpt-5-lite-8b-16k` `n=6`, `qwen35-9b-16k` `n=6`) + paired length-matched narrative prose with randomized fact positions (`n=4` each) across `original`, `observation_masking`, `bm25_select`, `dense_select`, `en_struct_rel`, `language_matched_rel`, and `language_matched_salience_rel`, plus `ToolMessagesDroppedByTemplate` server guard (`aeb4c4b`) and initial `aca3ef2` scorer calibration (`Ohm ↔ Ω`, decimal-drift forbidden claims, `not disclosed`).
+  - **Key verified findings (uniform `aca3ef2` re-scoring):** (1) live RU/EN token premium scales from `+2.5%/+4.3%` (`YandexGPT-5-Lite`) and `+11.6%/+12.2%` (`GigaChat3.1`) to `+25.2%/+39.3%` (`Qwen3.5-9B`, driving `60%` RU truncation rejections vs `0%` on EN prose salience); (2) `en_struct_rel/ru` drifted to English on `11/12` (`91.7%`) `GigaChat3.1` summaries; (3) `prompt-only` salience boosted EN across 3/3 models (`YandexGPT 50→100% SemAcc, +14.5% NetInSav`; `Qwen3.5 +1.8% NetInSav` on prose) yet degraded or stalled RU on 3/3 models; (4) `qwen3-embedding:4b` `dense_select` replicated `100% EN vs 0% RU` `cross_turn_update` asymmetry on 3/3 models; (5) live traces revealed partial coreference state blending (`YandexGPT`) and amnesic abstention (`UnasCtx=0%` at `Abst=100%`).
+- [ ] **P1.2 Early Scorer Calibration Pilot (`$0`, `n=20` stratified RU/EN summaries & answers from P1.1 traces):**
+  Initial 3 live-trace fixes landed in `aca3ef2`; inspect remaining 20 stratified summaries/answers for morphology/exception blind spots before scaling Phase 2.
+- [ ] **P1.3 Frontier / Large-Model Scale Strengthening (deferred until local Phase 1/2 held-out protocol is frozen; freemium `GigaChat 4 / 3.5 Ultra` + `~$3–$5` `DeepSeek-V3` / `GPT-4o-mini`):**
+  Run on final held-out `Stage C-eval` / `RUMBA` slices (4 core modes) to verify persistence beyond local ≤10B models without wasting freemium/API quota on dev iterations.
 - [ ] **DECISION GATE 1 (2027-01-20 – 2027-01-25) — Hard Lock:**
   1. Lock **one primary venue** (**CODI & CRAC 2027**, 2027-04-25) and **one unified RQ** (either *Cross-Lingual Interaction `Language × Fertility × Rolling Depth`* or *Diagnostic Protocol* if GEM CFP fits better).
   2. Decide whether **Stage D** is needed beyond calibrated `prompt-only + exact tokenizer`:
