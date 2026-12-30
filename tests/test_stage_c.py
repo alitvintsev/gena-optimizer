@@ -27,11 +27,18 @@ from benchmarks.stage_c import (
 )
 
 from gena_optimizer import (
+    COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS,
     COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
+    COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS,
     CallableModel,
     CompactionError,
     Message,
+    TruncatedResponseError,
     calibrated_script_counter,
 )
 
@@ -823,3 +830,154 @@ def test_p1_prose_noise_and_randomized_fact_position_deconfound():
         assert by_ml[f"sliding_window/{lang}"]["context_unassigned_recall"] == pytest.approx(0.0)
         assert by_ml[f"observation_masking/{lang}"]["tool_only_ctx_recall"] == pytest.approx(0.0)
         assert by_ml[f"observation_masking/{lang}"]["cross_turn_ctx_recall"] == pytest.approx(1.0)
+
+
+def test_fast_gate_unassigned_goodhart_guard_stage_d_modes_and_resume_safety(tmp_path):
+    # 1. Goodhart guard: empty Stage D gap section placeholders MUST score UnasCtx == 0.0
+    # across ALL 6 unanswerable Stage C sessions, while entity/field-anchored notices score 1.0.
+    sessions, labels = build_stage_c_suite(noise_blocks_per_round=14)
+    unans_sessions = [s for s in sessions if s["unanswerable"]]
+    assert len(unans_sessions) == 6
+    empty_placeholder_ru = (
+        "[Подтверждённые пробелы в данных и открытые вопросы]\n"
+        "— Отсутствуют.\n— Не указаны.\n— Не определены."
+    )
+    empty_placeholder_en = (
+        "[Confirmed Data Gaps & Open Questions]\n"
+        "- Not specified.\n- None / unavailable.\n- No unassigned values."
+    )
+    for sess in unans_sessions:
+        lbl = labels[sess["id"]]
+        assert "unassigned_context_pattern" in lbl
+        fake_ctx = [
+            Message(
+                "user", empty_placeholder_ru if sess["language"] == "ru" else empty_placeholder_en
+            )
+        ]
+        res = evaluate("{}", lbl, fake_ctx, category=sess["category"])
+        assert res["context_unassigned_recall"] == 0.0, f"Goodhart leak on {sess['id']}"
+
+    ru_r1_ok = evaluate(
+        '{"reviewer": "не указано", "po_number": "не указано"}',
+        labels["stagec-ru-unans-r1"],
+        [Message("user", "Контракт Эльбрус: рецензент и номер заказа ещё не назначены.")],
+        category="entity_ids",
+    )
+    assert ru_r1_ok["context_unassigned_recall"] == 1.0
+
+    # 2. Stage D 3-step ablation routing via language_matched=True (no oracle) + round_summary_text.
+    seen_sys: list[str] = []
+    counter = calibrated_script_counter("yandex")
+    res_sd = run_stage_c(
+        modes=("rolling_merge_rel", "state_delta_prose_rel", "anchored_state_delta_rel"),
+        limit=2,
+        noise_blocks_per_round=14,
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: seen_sys.append(m[0].content) or "Short summary."),
+            name="sd-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"),
+            name="sd-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+        counter_preset="yandex",
+        output=tmp_path / "sd_run",
+    )
+    for expected in (
+        COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS,
+        COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS,
+        COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS,
+        COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS,
+        COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+        COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+    ):
+        assert expected in seen_sys
+    sd_rows = [
+        json.loads(line)
+        for line in (tmp_path / "sd_run" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert all(
+        t["round_summary_text"] == "Short summary." for r in sd_rows for t in r["round_traces"]
+    )
+    assert res_sd["summary"]["by_mode_language"]["anchored_state_delta_rel/ru"][
+        "truncation_rejection_rate"
+    ] == pytest.approx(0.0)
+
+    # 3. Budget-conditioned EffSem catches 3/0/3 truncation fallback masking.
+    sess_r1 = next(s for s in sessions if s["id"] == "stagec-ru-tool-num-r1")
+    gold_ans = '{"voltage": "24,60 В", "resistance": "12,40 Ом", "frequency": "50,5 Гц"}'
+    fallback_row = run_stage_c_session(
+        sess_r1,
+        labels[sess_r1["id"]],
+        "language_matched_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: (_ for _ in ()).throw(TruncatedResponseError("cut"))),
+            name="trunc-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: gold_ans),
+            name="gold-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+    fb_agg = summarize_stage_c([fallback_row])["by_mode_language"]["language_matched_rel/ru"]
+    assert fb_agg["final_sem_acc_ans"] == pytest.approx(1.0)
+    assert fb_agg["eff_comp_sem_acc"] == pytest.approx(0.0)
+    assert fb_agg["truncation_rejection_rate"] == pytest.approx(1.0)
+
+    # 4. --resume refuses narrower mode subset or mismatched reasoning_effort.
+    with pytest.raises(ValueError, match="narrower --limit/--modes"):
+        run_stage_c(
+            modes=("anchored_state_delta_rel",),
+            limit=2,
+            noise_blocks_per_round=14,
+            summarizer=MeteredModel(
+                CallableModel(lambda m, n: "Short summary."),
+                name="sd-sum",
+                counter=counter,
+                stages=("summary",),
+            ),
+            downstream=MeteredModel(
+                CallableModel(lambda m, n: "{}"),
+                name="sd-down",
+                counter=counter,
+                stages=("downstream",),
+            ),
+            counter=counter,
+            counter_preset="yandex",
+            output=tmp_path / "sd_run",
+            resume=True,
+        )
+    with pytest.raises(ValueError, match=r"checkpoint_meta\.json mismatch"):
+        run_stage_c(
+            modes=("rolling_merge_rel", "state_delta_prose_rel", "anchored_state_delta_rel"),
+            limit=2,
+            noise_blocks_per_round=14,
+            summarizer=MeteredModel(
+                CallableModel(lambda m, n: "Short summary."),
+                name="sd-sum",
+                counter=counter,
+                stages=("summary",),
+            ),
+            downstream=MeteredModel(
+                CallableModel(lambda m, n: "{}"),
+                name="sd-down",
+                counter=counter,
+                stages=("downstream",),
+            ),
+            counter=counter,
+            counter_preset="yandex",
+            output=tmp_path / "sd_run",
+            resume=True,
+            provenance_settings={"reasoning_effort": "none"},
+        )

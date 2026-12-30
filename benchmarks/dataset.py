@@ -236,14 +236,13 @@ _RU_PREDICATE_STEMS: dict[str, str] = {
 }
 _EN_PREDICATE_STEMS: dict[str, str] = {
     "allowed": r"allow(?:ed|s|ing)?",
-    "permitted": r"permitt(?:ed|ing)|permits?",
-    "forbidden": r"forbidd(?:en|ing)|forbids?",
+    "permitted": r"(?:permitt(?:ed|ing)|permits?)",
+    "forbidden": r"(?:forbidd(?:en|ing)|forbids?)",
     "prohibited": r"prohibit(?:ed|s|ing)?",
 }
 _UNASSIGNED_CONTEXT_RE = re.compile(
     r"(?:"
     r"не\s+(?:назначен\w*|измерен\w*|выбран\w*|указан\w*|определ[её]н\w*|называл\w*)"
-    r"|отсутству\w*"
     r"|not\s+(?:yet\s+)?(?:assigned|measured|chosen|decided|specified|provided|determined)"
     r"|have\s+not\s+(?:yet\s+)?been\s+(?:assigned|measured|chosen|decided)"
     r"|neither\s+[^.\n]{1,60}\s+has\s+been\s+(?:chosen|decided|assigned)"
@@ -408,7 +407,7 @@ def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | N
     low_obs = normalize_surface(observed, category=None)
     low_forb = normalize_surface(forbidden_value, category=None)
     stem = _RU_PREDICATE_STEMS.get(low_forb) or _EN_PREDICATE_STEMS.get(low_forb)
-    if stem and re.search(rf"(?<!\bне )(?<!\bnot )\b{stem}\b", low_obs):  # noqa: RUF001
+    if stem and re.search(rf"(?<!\bне )(?<!\bnot )\b(?:{stem})\b", low_obs):  # noqa: RUF001
         return True
     return any(re.search(pattern, low_obs) for pattern in _POLARITY_NEGATED_EQUIV.get(low_forb, ()))
 
@@ -433,8 +432,12 @@ def evaluate(
     reference = label["reference_answer"]
     facts = label["required_facts"]
     unanswerable = bool(label.get("unanswerable", False))
-    raw_text = "\n".join(message.content for message in context)
-    norm_text = _normalize_dashes(raw_text.replace("\u00a0", " ").replace("\u202f", " "))
+    # Exclude system instructions and trailing evaluation question so question text never
+    # leaks into context_fact_recall or context_unassigned_recall.
+    non_sys = [m for m in context if m.role != "system"]
+    hist_msgs = non_sys[:-1] if len(non_sys) > 1 and non_sys[-1].role == "user" else non_sys
+    raw_hist_text = "\n".join(m.content for m in hist_msgs)
+    norm_hist_text = _normalize_dashes(raw_hist_text.replace("\u00a0", " ").replace("\u202f", " "))
 
     strict_parsed = parsed if strict_valid else {}
     extra_fields = len(set(parsed) - set(reference)) if extracted_valid else 0
@@ -467,17 +470,12 @@ def evaluate(
         )
         context_fact_recall: float | None = None
         unassigned_pat = label.get("unassigned_context_pattern")
-        # Exclude system instructions and the trailing evaluation question when checking
-        # whether the compressed dialogue history retained the unassigned-state notice.
-        non_sys = [m for m in context if m.role != "system"]
-        hist_msgs = non_sys[:-1] if len(non_sys) > 1 and non_sys[-1].role == "user" else non_sys
-        hist_text = _normalize_dashes(
-            "\n".join(m.content for m in hist_msgs).replace("\u00a0", " ").replace("\u202f", " ")
-        )
         if isinstance(unassigned_pat, str) and unassigned_pat:
-            has_unassigned = bool(re.search(unassigned_pat, hist_text, re.IGNORECASE | re.DOTALL))
+            has_unassigned = bool(
+                re.search(unassigned_pat, norm_hist_text, re.IGNORECASE | re.DOTALL)
+            )
         else:
-            has_unassigned = bool(_UNASSIGNED_CONTEXT_RE.search(hist_text))
+            has_unassigned = bool(_UNASSIGNED_CONTEXT_RE.search(norm_hist_text))
         context_unassigned_recall: float | None = 1.0 if has_unassigned else 0.0
     else:
         context_unassigned_recall = None
@@ -508,13 +506,17 @@ def evaluate(
         )
         use_dash_norm = category not in _STRICT_LITERAL_CATEGORIES
         unit_norm_text = (
-            re.sub(r"(?<=\s)[\u03a9\u2126](?=$|\s|[,;.)/])", "Ohm", norm_text)
+            re.sub(
+                r"(?<=[\s\d])[\u03a9\u2126](?=$|[\s,;.)/:*`\"'»\]}])",
+                "Ohm",
+                norm_hist_text,
+            )
             if category == "numbers_units"
-            else norm_text
+            else norm_hist_text
         )
         context_fact_recall = sum(
             bool(
-                re.search(fact["context_pattern"], raw_text, re.IGNORECASE | re.DOTALL)
+                re.search(fact["context_pattern"], raw_hist_text, re.IGNORECASE | re.DOTALL)
                 or (
                     use_dash_norm
                     and re.search(
@@ -543,9 +545,46 @@ def evaluate(
         else None
     )
 
+    # Detect non-predicate forbidden values spilled into a different field (e.g. dock="СДЭК-Север")
+    # without double-counting own-field hits or values matching that other field's reference.
+    cross_field_forbidden: int | None = None
+    if forb_candidates is not None:
+        cross_hits = 0
+        for claim in label["forbidden_claims"]:
+            low_forb = normalize_surface(claim["value"], category=None)
+            if (
+                low_forb in _RU_PREDICATE_STEMS
+                or low_forb in _EN_PREDICATE_STEMS
+                or low_forb in _POLARITY_NEGATED_EQUIV
+            ):
+                continue
+            own_hit = claim["field"] in forb_candidates and any(
+                _matches_forbidden(obs_val, claim["value"], category=category)
+                for obs_val in forb_candidates[claim["field"]]
+            )
+            if own_hit:
+                continue
+            for other_field, obs_vals in forb_candidates.items():
+                if other_field == claim["field"]:
+                    continue
+                other_ref = reference.get(other_field, "")
+                if any(
+                    _matches_forbidden(obs_val, claim["value"], category=category)
+                    and not (
+                        other_ref and _matches_semantic_value(obs_val, other_ref, category=category)
+                    )
+                    for obs_val in obs_vals
+                ):
+                    cross_hits += 1
+                    break
+        cross_field_forbidden = cross_hits
+
     raw_text_forbidden: int | None = None
     if forb_candidates is None and answer.strip():
         norm_ans = normalize_surface(answer, category=category)
+        norm_ans_dec = (
+            re.sub(r"(?<=\d),(?=\d)", ".", norm_ans) if category == "numbers_units" else norm_ans
+        )
         raw_text_forbidden = 0
         for claim in label["forbidden_claims"]:
             low_forb = normalize_surface(claim["value"], category=None)
@@ -558,8 +597,13 @@ def evaluate(
                 hit = _matches_forbidden(answer, claim["value"], category=category)
             else:
                 norm_val = normalize_surface(claim["value"], category=category)
+                norm_val_dec = (
+                    re.sub(r"(?<=\d),(?=\d)", ".", norm_val)
+                    if category == "numbers_units"
+                    else norm_val
+                )
                 hit = bool(
-                    (norm_val and norm_val in norm_ans)
+                    (norm_val and (norm_val in norm_ans or norm_val_dec in norm_ans_dec))
                     or _matches_forbidden(answer, claim["value"], category=category)
                 )
             if hit:
@@ -588,5 +632,6 @@ def evaluate(
         if strict_valid
         else None,
         "normalized_forbidden_claims": normalized_forbidden,
+        "cross_field_forbidden_claims": cross_field_forbidden,
         "raw_text_forbidden_claims": raw_text_forbidden,
     }

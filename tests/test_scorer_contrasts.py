@@ -555,3 +555,103 @@ def test_p1_2_scorer_calibration_ohm_symbol_decimal_forbidden_and_not_disclosed(
     # 3. 'not disclosed' is recognized as abstention.
     assert is_abstention_value("not disclosed") is True
     assert is_abstention_value("not yet disclosed") is True
+
+
+def test_fast_gate_scorer_hardening_precedence_markdown_ohm_question_leak_and_cross_field():
+    # 1. Regex alternation precedence in _EN_PREDICATE_STEMS: 'not permits' / 'not forbids' = 0.
+    en_neg = {
+        "id": "neg-prec",
+        "reference_answer": {"status": "forbidden"},
+        "required_facts": [{"field": "status", "value": "forbidden", "context_pattern": r"forbid"}],
+        "forbidden_claims": [{"field": "status", "value": "permitted"}],
+    }
+    assert (
+        evaluate(
+            '{"status": "policy not permits direct merge"}',
+            en_neg,
+            [],
+            category="negations_exceptions",
+        )["normalized_forbidden_claims"]
+        == 0
+    )
+    assert (
+        evaluate(
+            '{"status": "policy permits direct merge"}',
+            en_neg,
+            [],
+            category="negations_exceptions",
+        )["normalized_forbidden_claims"]
+        == 1
+    )
+
+    # 2. Markdown-wrapped / attached SI Ohm symbol matches EN 'Ohm' in context_fact_recall.
+    en_ohm = {
+        "id": "ohm-md",
+        "reference_answer": {"resistance": "8.75 Ohm"},
+        "required_facts": [
+            {"field": "resistance", "value": "8.75 Ohm", "context_pattern": r"8\.75\ Ohm"}
+        ],
+        "forbidden_claims": [{"field": "resistance", "value": "14.10 Ohm"}],
+    }
+    for ctx_str in ("Resistance **8.75 Ω**.", "Resistance `8.75 Ω`.", 'Value "8.75 Ω"'):
+        res = evaluate(
+            '{"resistance": "8.75 Ω"}',
+            en_ohm,
+            [Message("user", ctx_str)],
+            category="numbers_units",
+        )
+        assert res["context_fact_recall"] == 1.0, ctx_str
+
+    # 3. Unparseable prose/broken JSON still catches decimal-drift forbidden claims on numbers.
+    ru_num = {
+        "id": "num-raw-dec",
+        "reference_answer": {"voltage": "24,60 В"},
+        "required_facts": [
+            {"field": "voltage", "value": "24,60 В", "context_pattern": r"24,60\ В"}
+        ],
+        "forbidden_claims": [{"field": "voltage", "value": "36,00 В"}],
+    }
+    raw_res = evaluate(
+        'broken json "voltage": "36.00 В"',
+        ru_num,
+        [],
+        category="numbers_units",
+    )
+    assert raw_res["normalized_forbidden_claims"] is None
+    assert raw_res["raw_text_forbidden_claims"] == 1
+
+    # 4. Trailing evaluation question never leaks into answerable context_fact_recall.
+    q_leak_res = evaluate(
+        '{"status": "forbidden"}',
+        en_neg,
+        [
+            Message("system", "Answer in JSON."),
+            Message("user", "Routine check complete."),
+            Message("user", "Is direct merge allowed or forbidden?"),
+        ],
+        category="negations_exceptions",
+    )
+    assert q_leak_res["context_fact_recall"] == 0.0
+
+    # 5. Cross-field forbidden spill (e.g. forbidden courier value placed into dock field).
+    xturn_lbl = {
+        "id": "xturn-spill",
+        "reference_answer": {"courier": "Байкал-Экспресс", "dock": "К7"},
+        "required_facts": [
+            {"field": "courier", "value": "Байкал-Экспресс", "context_pattern": r"Байкал"},
+            {"field": "dock", "value": "К7", "context_pattern": r"К7"},
+        ],
+        "forbidden_claims": [
+            {"field": "courier", "value": "СДЭК-Север"},
+            {"field": "dock", "value": "П3"},
+        ],
+    }
+    spill_res = evaluate(
+        '{"courier": "Байкал-Экспресс", "dock": "СДЭК-Север"}',
+        xturn_lbl,
+        [],
+        category="updated_facts",
+    )
+    assert spill_res["normalized_forbidden_claims"] == 0
+    assert spill_res["cross_field_forbidden_claims"] == 1
+    assert spill_res["unsupported_value_error"] is True

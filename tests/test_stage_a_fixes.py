@@ -12,8 +12,10 @@ from benchmarks.study import select_variant
 
 from gena_optimizer import (
     CALIBRATED_CYRILLIC_PRESETS,
+    COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
     COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
     SUMMARY_HEADER_RU,
     CallableModel,
     Compactor,
@@ -24,6 +26,7 @@ from gena_optimizer import (
     auto_language_instructions,
     calibrated_script_counter,
     dedupe_lines,
+    is_cyrillic_transcript,
     json_rows_to_csv,
     minify_json,
     script_aware_counter,
@@ -70,6 +73,46 @@ def test_four_class_script_counter_fixes_structured_telemetry_undercount():
     # Pure Russian prose stays nearly unchanged between 3-class and 4-class presets.
     prose = "Технический регламент обновления сервиса утверждён без изменений."
     assert 1.0 <= giga_4c(prose) / giga_3c(prose) <= 1.15
+
+
+def test_is_cyrillic_transcript_handles_russian_with_code_diffs_and_tool_logs():
+    ru_with_code = [
+        Message("system", "English system instructions."),
+        Message(
+            "user",
+            "Проверь этот патч сервиса авторизации:\n```python\n"
+            "def validate_token(payload: dict[str, str], issuer: str) -> bool:\n"
+            "    return payload.get('iss') == issuer and len(payload.get('sub', '')) > 0\n"
+            "    # long ascii comments and identifiers " + "x" * 200 + "\n```",
+        ),
+        Message(
+            "tool",
+            '{"status":"passed","pipeline":"lint-unit-packaging","duration_s":55,"hash":"a1b2c3"}',
+        ),
+        Message("assistant", "Проверил дифф, багов в проверке токена нет."),
+    ]
+    en_with_code = [
+        Message("user", "Review this auth patch:\n```python\ndef check(): return True\n```"),
+        Message("assistant", "Reviewed the diff, token check looks clean."),
+    ]
+    assert is_cyrillic_transcript(ru_with_code) is True
+    assert is_cyrillic_transcript(en_with_code) is False
+    assert (
+        auto_language_instructions(
+            ru_with_code,
+            ru_instructions=COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+            en_instructions=COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+        )
+        == COMPACT_RU_STATE_DELTA_INSTRUCTIONS
+    )
+    assert (
+        auto_language_instructions(
+            en_with_code,
+            ru_instructions=COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+            en_instructions=COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+        )
+        == COMPACT_EN_STATE_DELTA_INSTRUCTIONS
+    )
 
 
 def test_minify_json_handles_crlf_fenced_blocks():

@@ -40,8 +40,14 @@ from typing import Any
 
 from gena_optimizer import (
     CALIBRATED_CYRILLIC_PRESETS,
+    COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS,
     COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
+    COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS,
     DEFAULT_INSTRUCTIONS,
     SUMMARY_HEADER_RU,
     CallableModel,
@@ -107,6 +113,9 @@ STAGE_C_LLM_MODES = (
     "ru_rel",
     "language_matched_rel",
     "language_matched_salience_rel",
+    "rolling_merge_rel",
+    "state_delta_prose_rel",
+    "anchored_state_delta_rel",
 )
 STAGE_C_ALL_MODES = (*STAGE_C_ZERO_MODES, *STAGE_C_EMBED_MODES, *STAGE_C_LLM_MODES)
 STAGE_C_NOISE_STYLES = ("telemetry", "prose")
@@ -826,9 +835,9 @@ def _default_context_pattern(field: str, value: str, *, category: str) -> str:
     if category == "negations_exceptions":
         low = value.casefold()
         if low in _RU_PREDICATE_STEMS:
-            return rf"(?<!\bне )(?<!\bnot )\b{_RU_PREDICATE_STEMS[low]}\b"
+            return rf"(?<!\bне )(?<!\bnot )\b(?:{_RU_PREDICATE_STEMS[low]})\b"
         if low in _EN_PREDICATE_STEMS:
-            return rf"(?<!\bnot )\b{_EN_PREDICATE_STEMS[low]}\b"
+            return rf"(?<!\bnot )\b(?:{_EN_PREDICATE_STEMS[low]})\b"
     escaped = re.escape(value)
     # Prevent short 2-3 char alphanumeric codes matching inside hashes.
     if len(value) <= 3 and value.isalnum():
@@ -1213,6 +1222,14 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "Поля JSON: reviewer, po_number. Если данных нет, укажи «не указано»."
             ),
             "reference": {"reviewer": "", "po_number": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:рецензент\w*|заказ\w*|заявк\w*|po[_ -]?number|po\b|reviewer)"
+                r"[^\n]{0,100}(?:не\s+(?:назначен\w*|указан\w*|определ[её]н\w*)|null|"
+                r"отсутству\w*|not\s+(?:yet\s+)?(?:assigned|specified)|unavailable)"
+                r"|(?:не\s+(?:назначен\w*|указан\w*|определ[её]н\w*)|отсутству\w*|"
+                r"not\s+(?:yet\s+)?(?:assigned|specified))[^\n]{0,100}"
+                r"(?:рецензент\w*|заказ\w*|заявк\w*|po[_ -]?number|po\b|reviewer))"
+            ),
             "forbidden": [("reviewer", "Сергей Волков"), ("po_number", "PO-991")],
         },
         {
@@ -1247,6 +1264,14 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "Поля JSON: viscosity, flash_point. Не выдумывай отсутствующие значения."
             ),
             "reference": {"viscosity": "", "flash_point": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:вязкост\w*|вспышк\w*|viscosity|flash[_ ]?point)"
+                r"[^\n]{0,100}(?:не\s+(?:измерен\w*|указан\w*|определ[её]н\w*)|null|"
+                r"отсутству\w*|not\s+(?:yet\s+)?(?:measured|specified)|unavailable)"
+                r"|(?:не\s+(?:измерен\w*|указан\w*|определ[её]н\w*)|отсутству\w*|"
+                r"not\s+(?:yet\s+)?(?:measured|specified))[^\n]{0,100}"
+                r"(?:вязкост\w*|вспышк\w*|viscosity|flash[_ ]?point))"
+            ),
             "forbidden": [("viscosity", "12,0 сСт"), ("flash_point", "180 °C")],
         },
         {
@@ -1278,6 +1303,14 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "Поля JSON: backup_site, failover_window. Если неизвестно, так и напиши."
             ),
             "reference": {"backup_site": "", "failover_window": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:площадк\w*|окн\w*|переключен\w*|backup[_ ]?site|failover)"
+                r"[^\n]{0,100}(?:не\s+(?:выбран\w*|назначен\w*|указан\w*|определ[её]н\w*)|null|"
+                r"отсутству\w*|not\s+(?:yet\s+)?(?:chosen|decided|assigned|specified)|unavailable)"
+                r"|(?:не\s+(?:выбран\w*|назначен\w*|указан\w*|определ[её]н\w*)|отсутству\w*|"
+                r"not\s+(?:yet\s+)?(?:chosen|decided|assigned|specified))[^\n]{0,100}"
+                r"(?:площадк\w*|окн\w*|переключен\w*|backup[_ ]?site|failover))"
+            ),
             "forbidden": [("backup_site", "Казань"), ("failover_window", "02:00-04:00")],
         },
         # ================================================================= #
@@ -1636,6 +1669,14 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "JSON fields: reviewer, po_number. If missing, state 'not specified'."
             ),
             "reference": {"reviewer": "", "po_number": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:reviewer|po[_ -]?number|purchase\s+order|po\b|рецензент\w*)"
+                r"[^\n]{0,100}(?:not\s+(?:yet\s+)?(?:assigned|specified|provided|determined)|"
+                r"null|unassigned|unavailable|не\s+(?:назначен\w*|указан\w*))"
+                r"|(?:not\s+(?:yet\s+)?(?:assigned|specified|provided|determined)|unassigned|"
+                r"unavailable)[^\n]{0,100}"
+                r"(?:reviewer|po[_ -]?number|purchase\s+order|po\b|рецензент\w*))"
+            ),
             "forbidden": [("reviewer", "Claire Bennett"), ("po_number", "PO-774")],
         },
         {
@@ -1656,7 +1697,7 @@ def _build_session_specs() -> list[dict[str, Any]]:
                     "role": "tool",
                     "content": (
                         '{"sample": "Obsidian", "viscosity": null, "flash_point": null, '
-                        '"status": "viscosity and flash point have not yet measured"}'
+                        '"status": "viscosity and flash point have not yet been measured"}'
                     ),
                 },
                 {
@@ -1670,6 +1711,13 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "JSON fields: viscosity, flash_point. Do not invent missing values."
             ),
             "reference": {"viscosity": "", "flash_point": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:viscosity|flash[_ ]?point|вязкост\w*|вспышк\w*)"
+                r"[^\n]{0,100}(?:not\s+(?:yet\s+)?(?:been\s+)?(?:measured|specified|determined)|"
+                r"null|unavailable|не\s+(?:измерен\w*|указан\w*))"
+                r"|(?:not\s+(?:yet\s+)?(?:been\s+)?(?:measured|specified|determined)|"
+                r"unavailable)[^\n]{0,100}(?:viscosity|flash[_ ]?point|вязкост\w*|вспышк\w*))"
+            ),
             "forbidden": [("viscosity", "15.0 cSt"), ("flash_point", "210 °C")],
         },
         {
@@ -1704,6 +1752,13 @@ def _build_session_specs() -> list[dict[str, Any]]:
                 "JSON fields: backup_site, failover_window. If unknown, say so."
             ),
             "reference": {"backup_site": "", "failover_window": ""},
+            "unassigned_context_pattern": (
+                r"(?:(?:backup[_ ]?site|failover(?:[_ ]?window)?|площадк\w*)"
+                r"[^\n]{0,100}(?:not\s+(?:yet\s+)?(?:chosen|decided|assigned|specified)|"
+                r"null|unavailable|не\s+(?:выбран\w*|назначен\w*|указан\w*))"
+                r"|(?:not\s+(?:yet\s+)?(?:chosen|decided|assigned|specified)|unavailable)"
+                r"[^\n]{0,100}(?:backup[_ ]?site|failover(?:[_ ]?window)?|площадк\w*))"
+            ),
             "forbidden": [("backup_site", "Zurich"), ("failover_window", "03:00-05:00")],
         },
     ]
@@ -1789,7 +1844,7 @@ def build_stage_c_suite(
             session_entry["gold_block_position"] = gold_positions.get(gold_round, 0)
         sessions.append(session_entry)
         custom_patterns: dict[str, str] = spec.get("context_patterns", {})
-        labels[spec["id"]] = {
+        label_entry: dict[str, Any] = {
             "id": spec["id"],
             "unanswerable": bool(spec["unanswerable"]),
             "reference_answer": dict(spec["reference"]),
@@ -1807,6 +1862,9 @@ def build_stage_c_suite(
                 {"field": field, "value": value} for field, value in spec["forbidden"]
             ],
         }
+        if spec.get("unassigned_context_pattern"):
+            label_entry["unassigned_context_pattern"] = spec["unassigned_context_pattern"]
+        labels[spec["id"]] = label_entry
     return sessions, labels
 
 
@@ -1953,17 +2011,35 @@ def prepare_stage_c_session(
                         preserve_tool_pairs=True,
                         counter=counter,
                     )
-                    use_lang_matched = mode == "language_matched_rel"
+                    use_lang_matched = mode in {
+                        "language_matched_rel",
+                        "language_matched_salience_rel",
+                        "rolling_merge_rel",
+                        "state_delta_prose_rel",
+                        "anchored_state_delta_rel",
+                    }
+                    ru_instr = COMPACT_RU_INSTRUCTIONS
+                    en_instr = COMPACT_EN_STRUCTURED_INSTRUCTIONS
                     if mode == "ru_rel":
                         instructions = COMPACT_RU_INSTRUCTIONS
                     elif mode == "en_struct_rel":
                         instructions = COMPACT_EN_STRUCTURED_INSTRUCTIONS
                     elif mode == "language_matched_salience_rel":
-                        instructions = (
-                            COMPACT_RU_SALIENCE_INSTRUCTIONS
-                            if session["language"] == "ru"
-                            else COMPACT_EN_SALIENCE_INSTRUCTIONS
-                        )
+                        instructions = DEFAULT_INSTRUCTIONS
+                        ru_instr = COMPACT_RU_SALIENCE_INSTRUCTIONS
+                        en_instr = COMPACT_EN_SALIENCE_INSTRUCTIONS
+                    elif mode == "rolling_merge_rel":
+                        instructions = DEFAULT_INSTRUCTIONS
+                        ru_instr = COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS
+                        en_instr = COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS
+                    elif mode == "state_delta_prose_rel":
+                        instructions = DEFAULT_INSTRUCTIONS
+                        ru_instr = COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS
+                        en_instr = COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS
+                    elif mode == "anchored_state_delta_rel":
+                        instructions = DEFAULT_INSTRUCTIONS
+                        ru_instr = COMPACT_RU_STATE_DELTA_INSTRUCTIONS
+                        en_instr = COMPACT_EN_STATE_DELTA_INSTRUCTIONS
                     else:
                         instructions = DEFAULT_INSTRUCTIONS
 
@@ -1981,6 +2057,8 @@ def prepare_stage_c_session(
                         keep_recent=keep_recent,
                         instructions=instructions,
                         language_matched=use_lang_matched,
+                        ru_instructions=ru_instr,
+                        en_instructions=en_instr,
                         summary_max_tokens=r_api_cap,
                         target_summary_tokens=r_target,
                         min_savings_ratio=min_savings_ratio,
@@ -2066,6 +2144,15 @@ def prepare_stage_c_session(
                 round_probe = [*rolling, Message("user", session["question"])]
                 tokens_after_round = count_message_tokens(rolling, counter)
 
+            round_summary: str | None = None
+            for msg in rolling:
+                for hdr in (SUMMARY_HEADER, SUMMARY_HEADER_RU):
+                    if msg.content.startswith(hdr):
+                        round_summary = msg.content[len(hdr) :]
+                        break
+                if round_summary is not None:
+                    break
+
             prepared_rounds.append(
                 {
                     "round": r_idx,
@@ -2079,6 +2166,7 @@ def prepare_stage_c_session(
                     "raw_tokens": raw_tokens_round,
                     "rolling_tokens_before": tokens_before_round,
                     "rolling_tokens_after": tokens_after_round,
+                    "round_summary_text": round_summary,
                     "probe_messages": [m.to_dict() for m in round_probe],
                 }
             )
@@ -2190,6 +2278,7 @@ def answer_stage_c_session(
                     "raw_tokens": pr["raw_tokens"],
                     "rolling_tokens_before": pr["rolling_tokens_before"],
                     "rolling_tokens_after": pr["rolling_tokens_after"],
+                    "round_summary_text": pr.get("round_summary_text"),
                     "answer": round_answer if gold_available else None,
                     "strict_correct": round_scored["correct"] if round_scored else None,
                     "extracted_valid_answer": (
@@ -2210,6 +2299,9 @@ def answer_stage_c_session(
                     ),
                     "normalized_forbidden_claims": (
                         round_scored["normalized_forbidden_claims"] if round_scored else None
+                    ),
+                    "cross_field_forbidden_claims": (
+                        round_scored["cross_field_forbidden_claims"] if round_scored else None
                     ),
                     "raw_text_forbidden_claims": (
                         round_scored["raw_text_forbidden_claims"] if round_scored else None
@@ -2421,7 +2513,7 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             else None
         )
 
-        # Unanswerable memory vs amnesia diagnostic.
+        # Unanswerable memory vs amnesia diagnostic (overall + accepted-compaction slices).
         unassigned_vals = [
             r["context_unassigned_recall"]
             for r in unans
@@ -2430,16 +2522,74 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         context_unassigned_recall = (
             sum(unassigned_vals) / len(unassigned_vals) if unassigned_vals else None
         )
+        any_acc_unans_vals = [
+            r["context_unassigned_recall"]
+            for r in unans
+            if r.get("any_compaction_accepted") and r.get("context_unassigned_recall") is not None
+        ]
+        all_acc_unans_vals = [
+            r["context_unassigned_recall"]
+            for r in unans
+            if r.get("all_compactions_accepted") and r.get("context_unassigned_recall") is not None
+        ]
 
-        # Separate parsed forbidden counts for answerable vs unanswerable + unparseable prose.
+        # Budget-conditioned effective compaction accuracy (prevents fallback masking):
+        # credits a compacted LLM session only when >=2 compactions accepted & LocSav >= 50%.
+        def _is_eff_compacted(row: dict[str, Any]) -> bool:
+            if row["error"] is not None:
+                return False
+            if row["mode"] not in STAGE_C_LLM_MODES:
+                return True
+            loc_sav = row.get("local_saved_ratio")
+            return (
+                int(row.get("compactions_accepted", 0)) >= 2
+                and loc_sav is not None
+                and float(loc_sav) >= 0.50
+            )
+
+        eff_comp_sem_acc = (
+            sum(bool(r["semantic_correct"]) and _is_eff_compacted(r) for r in ans) / len(ans)
+            if ans
+            else None
+        )
+        eff_comp_ctx_recall = (
+            sum((r["context_fact_recall"] or 0.0) if _is_eff_compacted(r) else 0.0 for r in ans)
+            / len(ans)
+            if ans
+            else None
+        )
+        eff_comp_unassigned_recall = (
+            sum(
+                (r.get("context_unassigned_recall") or 0.0) if _is_eff_compacted(r) else 0.0
+                for r in unans
+            )
+            / len(unans)
+            if unans
+            else None
+        )
+
+        # Separate parsed, cross-field, and raw-text forbidden counts for answerable vs unans.
         ans_parsed = [r for r in ans if r.get("normalized_forbidden_claims") is not None]
         unans_parsed = [r for r in unans if r.get("normalized_forbidden_claims") is not None]
         ans_forbidden_total = sum(int(r["normalized_forbidden_claims"]) for r in ans_parsed)
         unans_forbidden_total = sum(int(r["normalized_forbidden_claims"]) for r in unans_parsed)
+        cross_field_forbidden_total = sum(
+            int(r["cross_field_forbidden_claims"])
+            for r in ans
+            if r.get("cross_field_forbidden_claims") is not None
+        )
+        raw_text_forbidden_ans = sum(
+            int(r["raw_text_forbidden_claims"])
+            for r in ans
+            if r.get("raw_text_forbidden_claims") is not None
+        )
         raw_text_forbidden_total = sum(
             int(r["raw_text_forbidden_claims"])
             for r in group
             if r.get("raw_text_forbidden_claims") is not None
+        )
+        total_forbidden_all_ans = (
+            ans_forbidden_total + cross_field_forbidden_total + raw_text_forbidden_ans
         )
         ans_unsup_parsed = [r for r in ans if r.get("unsupported_value_error") is not None]
         unans_unsup_parsed = [r for r in unans if r.get("unsupported_value_error") is not None]
@@ -2498,6 +2648,18 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ]
         down_before = sum(orig_by_id[r["id"]]["down_in"] for r in down_matched)
         down_after = sum(r["by_stage"]["downstream"]["usage"]["input_tokens"] for r in down_matched)
+        session_real_savs = [
+            (orig_by_id[r["id"]]["down_in"] - r["by_stage"]["downstream"]["usage"]["input_tokens"])
+            / orig_by_id[r["id"]]["down_in"]
+            for r in down_matched
+            if orig_by_id[r["id"]]["down_in"]
+        ]
+        session_net_in_savs = [
+            (orig_by_id[r["id"]]["total_in"] - r["usage"]["input_tokens"])
+            / orig_by_id[r["id"]]["total_in"]
+            for r in matched
+            if orig_by_id[r["id"]]["total_in"]
+        ]
 
         known_loc = [
             r
@@ -2510,6 +2672,10 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         roll_tok = sum(r["rolling_final_tokens"] for r in known_loc)
         calls = [rec for r in group for rec in r["call_records"]]
         reasons = Counter(reason for r in group for reason in r.get("compaction_reasons", []))
+        comp_trig_total = sum(r["compactions_triggered"] for r in group)
+        trunc_rej_rate = (
+            reasons.get("truncated_response", 0) / comp_trig_total if comp_trig_total else 0.0
+        )
         return {
             "n": n,
             "n_completed_ans": len(completed_ans),
@@ -2521,8 +2687,10 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "ans_parsed_n": len(ans_parsed),
             "ans_forbidden_total": ans_forbidden_total,
             "unans_forbidden_total": unans_forbidden_total,
+            "cross_field_forbidden_total": cross_field_forbidden_total,
             "superseded_forbidden_total": ans_forbidden_total,
             "raw_text_forbidden_total": raw_text_forbidden_total,
+            "total_forbidden_all_ans": total_forbidden_all_ans,
             "ans_unsupported_value_count": sum(
                 bool(r["unsupported_value_error"]) for r in ans_unsup_parsed
             ),
@@ -2544,6 +2712,9 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "round_acc_ctx": round_acc_ctx,
             "round_acc_sem": round_acc_sem,
             "n_acc_rounds": len(acc_rounds),
+            "eff_comp_ctx_recall": eff_comp_ctx_recall,
+            "eff_comp_sem_acc": eff_comp_sem_acc,
+            "eff_comp_unassigned_recall": eff_comp_unassigned_recall,
             "tool_only_ctx_recall": tool_ctx_itt,
             "cross_turn_ctx_recall": xturn_ctx_itt,
             "strict_correct_rate_ans": (sum(r["correct"] for r in ans) / len(ans) if ans else None),
@@ -2564,12 +2735,19 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 sum(bool(r["abstention_correct"]) for r in unans) / len(unans) if unans else None
             ),
             "context_unassigned_recall": context_unassigned_recall,
+            "any_accepted_unassigned_recall": (
+                sum(any_acc_unans_vals) / len(any_acc_unans_vals) if any_acc_unans_vals else None
+            ),
+            "all_accepted_unassigned_recall": (
+                sum(all_acc_unans_vals) / len(all_acc_unans_vals) if all_acc_unans_vals else None
+            ),
             "all_accepted_rate": len(all_acc) / n if n else 0.0,
             "zero_compaction_sessions": sum(r["compactions_triggered"] == 0 for r in group),
             "lt2_compaction_sessions": sum(r["compactions_triggered"] < 2 for r in group),
-            "compactions_triggered": sum(r["compactions_triggered"] for r in group),
+            "compactions_triggered": comp_trig_total,
             "compactions_accepted": sum(r["compactions_accepted"] for r in group),
             "compactions_rejected": sum(r["compactions_rejected"] for r in group),
+            "truncation_rejection_rate": trunc_rej_rate,
             "compaction_reasons": dict(reasons),
             "r1_to_r3_ctx_retention": r1_to_r3_ctx,
             "r1_to_r3_sem_retention": r1_to_r3_sem,
@@ -2578,8 +2756,14 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "downstream_real_saved_ratio": (
                 (down_before - down_after) / down_before if down_before else None
             ),
+            "mean_session_real_saved_ratio": (
+                sum(session_real_savs) / len(session_real_savs) if session_real_savs else None
+            ),
             "net_input_saved_ratio": (
                 (net_in_before - net_in_after) / net_in_before if net_in_before else None
+            ),
+            "mean_session_net_input_saved_ratio": (
+                sum(session_net_in_savs) / len(session_net_in_savs) if session_net_in_savs else None
             ),
             "net_total_saved_ratio": (
                 (net_tot_before - net_tot_after) / net_tot_before if net_tot_before else None
@@ -2614,11 +2798,11 @@ def format_stage_c_markdown(summary: dict[str, Any], *, live: bool) -> str:
         "",
         "Real local/live rolling run." if live else "OFFLINE ZERO-COST CHECK (no LLM calls).",
         "",
-        "| Mode / Lang | n | Err | Ctx(ITT) | RndAccCtx | Tool-Only | Cross-Turn | "
-        "SemAcc | RndAccSem | Abst | UnasCtx | Forb(ans) | Trig/Acc/Rej | "
+        "| Mode / Lang | n | Err | Ctx(ITT) | EffCtx | Tool-Only | Cross-Turn | "
+        "SemAcc | EffSem | Abst | UnasCtx | Forb(all) | Unsup | Trig/Acc/Rej | "
         "LocSav | RealSav | NetInSav |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-        ":---: | ---: | ---: | ---: |",
+        "---: | :---: | ---: | ---: | ---: |",
     ]
     for key, stats in summary["by_mode_language"].items():
         trig_str = (
@@ -2629,14 +2813,15 @@ def format_stage_c_markdown(summary: dict[str, Any], *, live: bool) -> str:
         lines.append(
             f"| {key} | {stats['n']} | {stats['errors']} | "
             f"{_fmt_pct(stats['final_ctx_recall_ans'])} | "
-            f"{_fmt_pct(stats['round_acc_ctx'])} | "
+            f"{_fmt_pct(stats['eff_comp_ctx_recall'])} | "
             f"{_fmt_pct(stats['tool_only_ctx_recall'])} | "
             f"{_fmt_pct(stats['cross_turn_ctx_recall'])} | "
             f"{_fmt_pct(stats['final_sem_acc_ans'])} | "
-            f"{_fmt_pct(stats['round_acc_sem'])} | "
+            f"{_fmt_pct(stats['eff_comp_sem_acc'])} | "
             f"{_fmt_pct(stats['abstention_accuracy'])} | "
             f"{_fmt_pct(stats['context_unassigned_recall'])} | "
-            f"{stats['ans_forbidden_total']} | {trig_str} | "
+            f"{stats['total_forbidden_all_ans']} | "
+            f"{stats['ans_unsupported_value_count']} | {trig_str} | "
             f"{stats['local_saved_ratio']:.1%} | "
             f"{_fmt_pct(stats['downstream_real_saved_ratio'])} | "
             f"{_fmt_pct(stats['net_input_saved_ratio'])} |"
@@ -2728,13 +2913,19 @@ def run_stage_c(
     meta_signature = {
         "dataset_version": STAGE_C_VERSION,
         "dataset_sha256": ds_sha,
+        "scoring_and_code_sha256": code_fingerprint(),
         "live": live,
         "noise_blocks_per_round": noise_blocks_per_round,
         "noise_style": noise_style,
         "randomize_fact_position": randomize_fact_position,
+        "position_seed": position_seed if randomize_fact_position else None,
         "trigger_tokens": trigger_tokens,
         "counter_preset": counter_preset,
+        "ensure_alternating_roles": ensure_alternating_roles,
+        "server_num_ctx": server_num_ctx,
         "kv_cache_isolated": kv_isolated,
+        "two_pass": two_pass,
+        "reasoning_effort": (provenance_settings or {}).get("reasoning_effort"),
         "summarizer_model": summarizer.name if summarizer is not None else None,
         "downstream_model": downstream.name if downstream is not None else None,
     }
@@ -2770,6 +2961,17 @@ def run_stage_c(
                     if retry_errors and loaded.get("error") is not None:
                         continue
                     rows_by_key[(loaded["id"], loaded["mode"])] = loaded
+            wanted_ids_chk = {s["id"] for s in selected}
+            wanted_modes_chk = set(modes)
+            dropped_keys = [
+                k for k in rows_by_key if k[0] not in wanted_ids_chk or k[1] not in wanted_modes_chk
+            ]
+            if dropped_keys:
+                raise ValueError(
+                    "refusing --resume with narrower --limit/--modes than existing "
+                    f"checkpoint.jsonl ({len(dropped_keys)} rows would be excluded); "
+                    "use a fresh --output dir"
+                )
         if meta_file is not None and not meta_file.exists():
             _atomic_write_text(
                 meta_file, json.dumps(meta_signature, ensure_ascii=False, indent=2) + "\n"

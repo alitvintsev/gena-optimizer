@@ -2,13 +2,20 @@
 
 from gena_optimizer.base import Optimizer
 from gena_optimizer.compaction import (
+    COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS,
     COMPACT_EN_STRUCTURED_INSTRUCTIONS,
     COMPACT_RU_INSTRUCTIONS,
+    COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
+    COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS,
     DEFAULT_INSTRUCTIONS,
     SUMMARY_HEADER_RU,
     CompactionResult,
     Compactor,
     auto_language_instructions,
+    is_cyrillic_transcript,
 )
 from gena_optimizer.errors import (
     CompactionError,
@@ -50,8 +57,14 @@ __version__ = "0.1.0"
 
 __all__ = [
     "CALIBRATED_CYRILLIC_PRESETS",
+    "COMPACT_EN_ROLLING_MERGE_INSTRUCTIONS",
+    "COMPACT_EN_STATE_DELTA_INSTRUCTIONS",
+    "COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS",
     "COMPACT_EN_STRUCTURED_INSTRUCTIONS",
     "COMPACT_RU_INSTRUCTIONS",
+    "COMPACT_RU_ROLLING_MERGE_INSTRUCTIONS",
+    "COMPACT_RU_STATE_DELTA_INSTRUCTIONS",
+    "COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS",
     "DEFAULT_INSTRUCTIONS",
     "DEFAULT_TRANSFORMS",
     "SUMMARY_HEADER_RU",
@@ -81,6 +94,7 @@ __all__ = [
     "collapse_whitespace",
     "count_message_tokens",
     "dedupe_lines",
+    "is_cyrillic_transcript",
     "json_rows_to_csv",
     "minify_json",
     "script_aware_counter",
