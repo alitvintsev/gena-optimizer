@@ -379,7 +379,12 @@ class Compactor(Optimizer):
         try:
             text = self.summarize(older, instructions=effective_instructions)
         except TruncatedResponseError as exc:
-            return unchanged("rejected", "truncated_response", exc)
+            return unchanged(
+                "rejected",
+                "truncated_response",
+                exc,
+                candidate_summary=exc.partial_text,
+            )
         except (ModelError, CompactionError) as exc:
             if not capture_errors:
                 raise
@@ -459,6 +464,21 @@ def _strip_summary_headers(text: str) -> str:
 
 
 _FENCED_CODE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_SPAN = re.compile(r"`[^`\n]+`")
+_URL_SPAN = re.compile(r"https?://\S+")
+_JSON_KEY_SPAN = re.compile(r'"[A-Za-z_][A-Za-z0-9_.-]*"\s*:')
+_KEY_VAL_SPAN = re.compile(r"\b[A-Za-z_][A-Za-z0-9_.-]*=[^\s,;}\]]+")
+_FILE_PATH_SPAN = re.compile(r"(?:(?<=[\s(\[\"'=])|^)(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+
+
+def _strip_technical_ascii(text: str) -> str:
+    """Strip fenced/inline code, URLs, paths, and ASCII key=val/JSON keys."""
+    cleaned = _FENCED_CODE_BLOCK.sub(" ", text)
+    cleaned = _INLINE_CODE_SPAN.sub(" ", cleaned)
+    cleaned = _URL_SPAN.sub(" ", cleaned)
+    cleaned = _JSON_KEY_SPAN.sub(" ", cleaned)
+    cleaned = _KEY_VAL_SPAN.sub(" ", cleaned)
+    return _FILE_PATH_SPAN.sub(" ", cleaned)
 
 
 def _is_cyrillic_dominant(text: str) -> bool:
@@ -474,19 +494,18 @@ def _is_cyrillic_dominant(text: str) -> bool:
 def is_cyrillic_transcript(messages: Iterable[MessageLike]) -> bool:
     """Detect whether a conversation's natural-language turns are Russian/Cyrillic.
 
-    Inspects ``user``/``assistant`` turns with fenced code blocks stripped so Russian
-    discussions containing English code diffs or ASCII tool telemetry still route to
-    Russian compaction prompts (threshold: >=25% Cyrillic among alphabetic characters,
-    with >=12 Cyrillic letters; short transcripts fall back to simple majority).
+    Inspects ``user``/``assistant`` turns with fenced/inline code, URLs, file paths,
+    and ASCII ``key=value``/JSON keys stripped so Russian discussions containing
+    English code reviews, JSON tickets, or telemetry still route to Russian compaction
+    prompts (threshold: >=25% Cyrillic among alphabetic characters with >=12 Cyrillic
+    letters; short transcripts fall back to simple majority).
     """
     msgs = as_messages(messages)
-    nl_parts = [
-        _FENCED_CODE_BLOCK.sub(" ", m.content) for m in msgs if m.role in {"user", "assistant"}
-    ]
+    nl_parts = [_strip_technical_ascii(m.content) for m in msgs if m.role in {"user", "assistant"}]
     text = (
         "\n".join(nl_parts)
         if nl_parts
-        else "\n".join(m.content for m in msgs if m.role != "system")
+        else "\n".join(_strip_technical_ascii(m.content) for m in msgs if m.role != "system")
     )
     cyrillic = sum(
         1

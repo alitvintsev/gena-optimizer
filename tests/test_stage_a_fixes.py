@@ -17,10 +17,12 @@ from gena_optimizer import (
     COMPACT_RU_INSTRUCTIONS,
     COMPACT_RU_STATE_DELTA_INSTRUCTIONS,
     SUMMARY_HEADER_RU,
+    AnthropicModel,
     CallableModel,
     Compactor,
     Message,
     ModelError,
+    OpenAICompatibleModel,
     TruncatedResponseError,
     approximate_token_count,
     auto_language_instructions,
@@ -428,3 +430,70 @@ def test_select_variant_tiebreak_does_not_pick_reverse_alphabetically_when_price
 
     chosen = select_variant([row("structured-512"), row("prose-256"), row("structured-256")])
     assert chosen == "prose-256"
+
+
+def test_phase15_truncated_partial_text_preserved_and_cyrillic_routing_strips_tech_ascii():
+    # 1. OpenAICompatibleModel & AnthropicModel attach partial_text on TruncatedResponseError.
+    oai = OpenAICompatibleModel(
+        model="mock-oai",
+        api_key="k",
+        transport=lambda *_: {
+            "choices": [
+                {"finish_reason": "length", "message": {"content": "Частичная русская сводка..."}}
+            ]
+        },
+    )
+    with pytest.raises(TruncatedResponseError) as oai_exc:
+        oai.complete([Message("user", "hi")], max_tokens=16)
+    assert oai_exc.value.partial_text == "Частичная русская сводка..."
+
+    ant = AnthropicModel(
+        model="mock-ant",
+        api_key="k",
+        transport=lambda *_: {
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "Partial English summary..."}],
+        },
+    )
+    with pytest.raises(TruncatedResponseError) as ant_exc:
+        ant.complete([Message("user", "hi")], max_tokens=16)
+    assert ant_exc.value.partial_text == "Partial English summary..."
+
+    # Compactor forwards partial_text into candidate_summary (zero informative censoring).
+    messages = [
+        Message("user", "Контекст " * 50),
+        Message("assistant", "Ответ " * 50),
+        Message("user", "Вопрос"),
+    ]
+    comp_res = Compactor(oai, trigger_tokens=1, keep_recent=1, token_counter=len).run(messages)
+    assert comp_res.status == "rejected"
+    assert comp_res.reason == "truncated_response"
+    assert comp_res.candidate_summary == "Частичная русская сводка..."
+
+    # 2. Russian code-review / JSON support tickets with heavy inline code, URLs & paths
+    #    must still route to Russian (never false-routed to English).
+    ru_code_review = [
+        Message(
+            "user",
+            "Проверь патч в `src/gena_optimizer/compaction.py` и `benchmarks/stage_c.py`: "
+            '{"request_id": "req-991", "retry_policy": "exponential_backoff"} '
+            "status=failed endpoint=https://api.internal.example.com/v2/deployments/prod "
+            "Нужно вернуть старый таймаут и запретить авто-ретрай.",
+        ),
+        Message(
+            "assistant",
+            "Проверил `apply_observation_masking` и `Compactor._run` по ссылке "
+            "https://git.internal.example.com/org/repo/pull/412 — подтверждаю правку.",
+        ),
+    ]
+    assert is_cyrillic_transcript(ru_code_review) is True
+
+    en_code_review = [
+        Message(
+            "user",
+            "Please review `src/gena_optimizer/compaction.py` and keep timeout unchanged at "
+            "https://git.internal.example.com/org/repo/pull/412.",
+        ),
+        Message("assistant", "Confirmed, keeping the previous timeout and disabling auto-retry."),
+    ]
+    assert is_cyrillic_transcript(en_code_review) is False

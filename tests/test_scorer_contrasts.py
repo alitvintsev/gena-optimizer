@@ -655,3 +655,95 @@ def test_fast_gate_scorer_hardening_precedence_markdown_ohm_question_leak_and_cr
     assert spill_res["normalized_forbidden_claims"] == 0
     assert spill_res["cross_field_forbidden_claims"] == 1
     assert spill_res["unsupported_value_error"] is True
+
+
+def test_phase15_scorer_celsius_attached_ohm_en_stems_compound_forbidden_and_question_strip():
+    # 1. Cyrillic degree-C vs Latin degree-C and attached 8.75Ohm normalize cleanly.
+    assert normalize_surface("42,5 °С", category="numbers_units") == normalize_surface(
+        "42,5 °C", category="numbers_units"
+    )
+    temp_lbl = {
+        "id": "temp-c",
+        "reference_answer": {"temp": "42,5 °С"},
+        "required_facts": [{"field": "temp", "value": "42,5 °С", "context_pattern": r"42,5"}],
+        "forbidden_claims": [],
+    }
+    assert (
+        evaluate('{"temp": "42,5 °C"}', temp_lbl, [], category="numbers_units")["semantic_correct"]
+        is True
+    )
+    assert normalize_surface("8.75Ω", category="numbers_units") == normalize_surface(
+        "8.75 Ohm", category="numbers_units"
+    )
+    assert normalize_surface("8.75Ohm", category="numbers_units") == normalize_surface(
+        "8.75 Ohm", category="numbers_units"
+    )
+
+    # 2. English predicate inflection symmetry in negations_exceptions (mirrors RU stems).
+    en_neg = {
+        "id": "en-stem-sym",
+        "reference_answer": {"status": "forbidden"},
+        "required_facts": [{"field": "status", "value": "forbidden", "context_pattern": r"forbid"}],
+        "forbidden_claims": [{"field": "status", "value": "allowed"}],
+    }
+    for form in ("forbidden", "forbids", "forbidding"):
+        res = evaluate(
+            json.dumps({"status": form}),
+            en_neg,
+            [Message("user", "Direct merge is forbidden.")],
+            category="negations_exceptions",
+        )
+        assert res["semantic_correct"] is True, form
+        assert res["normalized_forbidden_claims"] == 0
+
+    # 3. Compound fields containing a forbidden superseded value must NOT evade _matches_forbidden.
+    ru_num = {
+        "id": "compound-forb",
+        "reference_answer": {"voltage": "24,60 В"},
+        "required_facts": [{"field": "voltage", "value": "24,60 В", "context_pattern": r"24,60"}],
+        "forbidden_claims": [{"field": "voltage", "value": "36,00 В"}],
+    }
+    comp_res = evaluate(
+        '{"voltage": "24,60 В / 36,00 В"}',
+        ru_num,
+        [],
+        category="numbers_units",
+    )
+    assert comp_res["normalized_forbidden_claims"] == 1
+    assert comp_res["semantic_correct"] is False
+
+    en_courier = {
+        "id": "compound-courier",
+        "reference_answer": {"courier": "BalticLine", "dock": "B4"},
+        "required_facts": [
+            {"field": "courier", "value": "BalticLine", "context_pattern": r"BalticLine"},
+            {"field": "dock", "value": "B4", "context_pattern": r"B4"},
+        ],
+        "forbidden_claims": [
+            {"field": "courier", "value": "NorthFreight"},
+            {"field": "dock", "value": "G2"},
+        ],
+    }
+    comp_en = evaluate(
+        '{"courier": "Courier NorthFreight", "dock": "Dock G2"}',
+        en_courier,
+        [],
+        category="updated_facts",
+    )
+    assert comp_en["normalized_forbidden_claims"] == 2
+
+    # 4. Empty-history probe with [system, user(question)] strips via label['question'].
+    empty_hist_lbl = {
+        **en_neg,
+        "question": "Is direct merge allowed or forbidden?",
+    }
+    empty_res = evaluate(
+        '{"status": "forbidden"}',
+        empty_hist_lbl,
+        [
+            Message("system", "Answer in JSON."),
+            Message("user", "Is direct merge allowed or forbidden?"),
+        ],
+        category="negations_exceptions",
+    )
+    assert empty_res["context_fact_recall"] == 0.0

@@ -1013,9 +1013,9 @@ def test_jetbrains_hybrid_mask_compact_and_state_delta_modes():
     )
     sys_prompts = [sys_p for sys_p, _ in seen_calls]
     transcripts = [tr for _, tr in seen_calls]
-    # Both RU and EN localized tool placeholders used (no oracle, no English leakage in RU).
-    assert any("[Предыдущий вывод инструмента скрыт" in tr for tr in transcripts)
-    assert any("[Earlier tool output omitted" in tr for tr in transcripts)
+    # Both RU and EN length-matched localized tool placeholders used (zero English leakage in RU).
+    assert any("[Вывод инструмента скрыт" in tr for tr in transcripts)
+    assert any("[Tool output omitted" in tr for tr in transcripts)
     assert COMPACT_RU_STATE_DELTA_INSTRUCTIONS in sys_prompts
     assert COMPACT_EN_STATE_DELTA_INSTRUCTIONS in sys_prompts
     # Tool-only facts are masked out before compaction (honest Complexity Trap trade-off).
@@ -1080,3 +1080,353 @@ def test_jetbrains_hybrid_mask_compact_and_state_delta_modes():
     assert summarize_stage_c([en_hybrid])["by_mode_language"]["mask_compact_rel/en"][
         "eff_comp_sem_acc"
     ] == pytest.approx(1.0)
+
+
+def test_phase15_strict_gold_mask_sufficient_atomic_hybrid_and_model_safe_pooling(tmp_path):
+    from benchmarks.cloud_adapter import (
+        GigaChatOAuthTransport,
+        RetryTransport,
+        build_cloud_model,
+        normalize_messages_for_gigachat,
+        normalize_messages_for_openai_tools,
+    )
+    from benchmarks.gate0 import apply_observation_masking
+    from benchmarks.paper_tables import (
+        aggregate_run_specs,
+        format_csv,
+        format_latex_macros,
+        is_prose_english_drift,
+    )
+    from benchmarks.run import ANSWER_INSTRUCTIONS
+    from benchmarks.stage_c import ANSWER_INSTRUCTIONS_RU, load_stage_c_sessions_jsonl
+
+    # 1. ANSWER_INSTRUCTIONS_RU is length-balanced within +-15 chars of ANSWER_INSTRUCTIONS.
+    assert abs(len(ANSWER_INSTRUCTIONS_RU) - len(ANSWER_INSTRUCTIONS)) <= 15
+
+    # 2. apply_observation_masking respects preserve_tool_pairs=True.
+    tool_msgs = [
+        Message("system", "sys"),
+        Message("user", "u1"),
+        Message("assistant", "a1"),
+        Message("tool", "t1_very_long_tool_output"),
+        Message("user", "u2"),
+    ]
+    kept = apply_observation_masking(
+        tool_msgs,
+        keep_recent=2,
+        roles=frozenset({"tool"}),
+        localized=True,
+        preserve_tool_pairs=True,
+    )
+    # keep_recent=2 splits right before tool(t1), so preserve_tool_pairs pulls split back before a1
+    # and keeps t1 unmasked alongside its owning assistant turn.
+    assert kept[3].content == "t1_very_long_tool_output"
+
+    # 3. StrictGold rejects R3 uncompacted leak (acc=2 in R1+R2, rej=1 in R3 for gold_intro_round=3)
+    #    AND credits observation_masking_sufficient in hybrid EffCtx/EffSem!
+    sessions, labels = build_stage_c_suite(noise_blocks_per_round=14)
+    counter = calibrated_script_counter("yandex")
+    r3_sess = next(s for s in sessions if s["id"] == "stagec-ru-tool-eid-r3")
+    calls_r3 = {"n": 0}
+
+    def _fail_on_r3(messages, max_tokens):
+        calls_r3["n"] += 1
+        if calls_r3["n"] == 3:
+            raise TruncatedResponseError("r3 cut", partial_text="Частичный R3")
+        return "Краткая сводка шума."
+
+    r3_row = run_stage_c_session(
+        r3_sess,
+        labels[r3_sess["id"]],
+        "anchored_state_delta_rel",
+        summarizer=MeteredModel(
+            CallableModel(_fail_on_r3), name="m-r3", counter=counter, stages=("summary",)
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: json.dumps(labels[r3_sess["id"]]["reference_answer"])),
+            name="m-r3",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+    # R1+R2 accepted (acc=2), R3 rejected (partial captured!), gold uncompacted -> StrictGold=0.0.
+    assert r3_row["compactions_accepted"] == 2
+    assert r3_row["compactions_rejected"] == 1
+    assert any(
+        c["reason"] == "truncated_response" and c["text"] == "Частичный R3"
+        for c in r3_row["candidate_summaries"]
+    )
+    r3_agg = summarize_stage_c([r3_row])["by_mode_language"]["anchored_state_delta_rel/ru"]
+    assert r3_agg["final_sem_acc_ans"] == pytest.approx(1.0)
+    assert r3_agg["eff_comp_sem_acc"] == pytest.approx(0.0)
+    assert r3_agg["eff_comp_ctx_recall"] == pytest.approx(0.0)
+
+    # Variant B bug 1A fix: R1=mask_sufficient, R2=rejected, R3=accepted -> EffSem=1.0!
+    fake_hyb_row = {
+        **r3_row,
+        "id": "stagec-en-xturn-1",
+        "language": "en",
+        "mode": "mask_compact_rel",
+        "gold_intro_round": 2,
+        "local_saved_ratio": 0.78,
+        "compactions_triggered": 2,
+        "compactions_accepted": 1,
+        "compactions_rejected": 1,
+        "context_fact_recall": 1.0,
+        "semantic_correct": True,
+        "round_traces": [
+            {
+                "round": 1,
+                "compaction_status": "accepted",
+                "compaction_reason": "observation_masking_sufficient",
+            },
+            {
+                "round": 2,
+                "compaction_status": "rejected",
+                "compaction_reason": "truncated_response",
+            },
+            {"round": 3, "compaction_status": "accepted", "compaction_reason": "compacted"},
+        ],
+    }
+    hyb_agg = summarize_stage_c([fake_hyb_row])["by_mode_language"]["mask_compact_rel/en"]
+    assert hyb_agg["mask_sufficient_rounds"] == 1
+    assert hyb_agg["eff_comp_sem_acc"] == pytest.approx(1.0)
+    assert hyb_agg["eff_comp_ctx_recall"] == pytest.approx(1.0)
+
+    # Atomic fallback on hybrid LLM rejection: rolling is NOT silently masked when LLM rejects.
+    r1_sess = next(s for s in sessions if s["id"] == "stagec-ru-tool-num-r1")
+    hyb_rej = run_stage_c_session(
+        r1_sess,
+        labels[r1_sess["id"]],
+        "mask_compact_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: (_ for _ in ()).throw(TruncatedResponseError("cut"))),
+            name="m-rej",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=None,
+        counter=counter,
+        trigger_tokens=100,  # force masking alone > trigger_tokens so LLM runs and rejects
+    )
+    assert hyb_rej["compactions_rejected"] == 3
+    assert hyb_rej["local_saved_ratio"] == pytest.approx(0.0)
+
+    # 4. Multi-model orig_by_key never clobbers across models and rejects duplicate baselines.
+    def _mock_row(model: str, mode: str, in_tok: int) -> dict[str, object]:
+        return {
+            "id": "s1",
+            "language": "en",
+            "category": "numbers_units",
+            "fact_source": "tool_only",
+            "gold_intro_round": 1,
+            "unanswerable": False,
+            "mode": mode,
+            "_model": model,
+            "error": None,
+            "raw_final_tokens": 1000,
+            "rolling_final_tokens": 400 if mode != "original" else 1000,
+            "local_saved_ratio": 0.6 if mode != "original" else 0.0,
+            "compactions_triggered": 2 if mode != "original" else 0,
+            "compactions_accepted": 2 if mode != "original" else 0,
+            "compactions_rejected": 0,
+            "compaction_reasons": [],
+            "round_traces": [{"round": 1, "compaction_status": "accepted"}],
+            "call_records": [],
+            "usage": {
+                "input_tokens": in_tok,
+                "output_tokens": 10,
+                "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0,
+            },
+            "by_stage": {
+                "downstream": {
+                    "usage": {
+                        "input_tokens": in_tok,
+                        "output_tokens": 10,
+                        "cached_input_tokens": 0,
+                        "cache_write_input_tokens": 0,
+                    }
+                }
+            },
+            "final_round_usage": {
+                "input_tokens": in_tok,
+                "output_tokens": 10,
+                "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0,
+            },
+            "scenario_latency_seconds": 0.1,
+            "correct": True,
+            "extracted_valid_answer": True,
+            "semantic_correct": True,
+            "context_fact_recall": 1.0,
+            "context_unassigned_recall": None,
+            "abstention_correct": None,
+            "normalized_forbidden_claims": 0,
+            "cross_field_forbidden_claims": 0,
+            "raw_text_forbidden_claims": 0,
+            "unsupported_value_error": False,
+        }
+
+    pooled = summarize_stage_c(
+        [_mock_row("mA", "original", 1000), _mock_row("mB", "original", 2000)]
+    )
+    assert pooled["by_mode_language"]["original/en"]["net_input_saved_ratio"] == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="duplicate original baseline"):
+        summarize_stage_c([_mock_row("mA", "original", 1000), _mock_row("mA", "original", 1500)])
+
+    # 5. Pass-1 disk checkpoint resumes without re-calling summarizer + --sessions-file works!
+    ext_file = tmp_path / "ext_eval.jsonl"
+    ext_file.write_text(
+        "\n".join(
+            json.dumps({"session": s, "label": labels[s["id"]]}, ensure_ascii=False)
+            for s in (sessions[0], sessions[12])
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ext_s, ext_l, ext_sha = load_stage_c_sessions_jsonl(ext_file)
+    assert len(ext_s) == 2 and len(ext_l) == 2 and len(ext_sha) == 64
+
+    p1_dir = tmp_path / "p1_resume"
+    sum_calls = {"n": 0}
+    down_calls = {"n": 0}
+
+    def _sum_track(m, n):
+        sum_calls["n"] += 1
+        return "Краткая сводка."
+
+    def _flush_crash_once():
+        down_calls["n"] += 1
+        if down_calls["n"] == 1:
+            raise KeyboardInterrupt("simulated Pass-2 interrupt")
+
+    with pytest.raises(KeyboardInterrupt, match="simulated Pass-2 interrupt"):
+        run_stage_c(
+            modes=("language_matched_rel",),
+            sessions_file=ext_file,
+            summarizer=MeteredModel(
+                CallableModel(_sum_track), name="s", counter=counter, stages=("summary",)
+            ),
+            downstream=MeteredModel(
+                CallableModel(lambda m, n: "{}"), name="d", counter=counter, stages=("downstream",)
+            ),
+            counter=counter,
+            counter_preset="yandex",
+            pass2_cache_flush=_flush_crash_once,
+            two_pass=True,
+            output=p1_dir,
+        )
+    assert (p1_dir / "pass1_checkpoint.jsonl").exists()
+    sum_after_crash = sum_calls["n"]
+    assert sum_after_crash > 0
+
+    # Resume runs Pass 2 ONLY — zero redundant Pass 1 summarizer calls!
+    run_stage_c(
+        modes=("language_matched_rel",),
+        sessions_file=ext_file,
+        summarizer=MeteredModel(
+            CallableModel(_sum_track), name="s", counter=counter, stages=("summary",)
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"), name="d", counter=counter, stages=("downstream",)
+        ),
+        counter=counter,
+        counter_preset="yandex",
+        pass2_cache_flush=lambda: None,
+        two_pass=True,
+        output=p1_dir,
+        resume=True,
+    )
+    assert sum_calls["n"] == sum_after_crash
+
+    # 6. Cloud adapter: OpenAI tool_call_id synthesis, GigaChat function + OAuth2, RetryTransport.
+    wired_oai = normalize_messages_for_openai_tools(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": "checking"},
+            {"role": "tool", "content": "voltage=24.60V"},
+            {"role": "user", "content": "ok"},
+            {"role": "tool", "content": "orphan_tool"},
+        ]
+    )
+    assert wired_oai[2]["tool_calls"][0]["id"] == "call_gena_0001"
+    assert wired_oai[3]["tool_call_id"] == "call_gena_0001"
+    assert (
+        wired_oai[5]["role"] == "assistant"
+        and wired_oai[5]["tool_calls"][0]["id"] == "call_gena_0002"
+    )
+    assert wired_oai[6]["tool_call_id"] == "call_gena_0002"
+
+    wired_gc = normalize_messages_for_gigachat([{"role": "tool", "content": "raw text"}])
+    assert wired_gc[0]["role"] == "function" and json.loads(wired_gc[0]["content"]) == {
+        "result": "raw text"
+    }
+
+    now = [1000.0]
+    fetched = {"n": 0}
+
+    def _tok_fetch(timeout: float) -> tuple[str, float]:
+        fetched["n"] += 1
+        return f"tok_{fetched['n']}", now[0] + 1800.0
+
+    seen_auth: list[str] = []
+    gc_tr = GigaChatOAuthTransport(
+        "basic_key",
+        token_fetcher=_tok_fetch,
+        clock=lambda: now[0],
+        transport=lambda u, h, b, t: (
+            seen_auth.append(h["Authorization"]) or {"choices": [{"message": {"content": "ok"}}]}
+        ),
+    )
+    gc_tr("u", {}, {}, 10.0)
+    gc_tr("u", {}, {}, 10.0)
+    assert fetched["n"] == 1
+    now[0] += 1750.0  # within 60s refresh margin
+    gc_tr("u", {}, {}, 10.0)
+    assert fetched["n"] == 2
+    assert seen_auth == ["Bearer tok_1", "Bearer tok_1", "Bearer tok_2"]
+
+    attempts = {"n": 0}
+    sleeps: list[float] = []
+
+    def _flaky(u, h, b, t):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise TimeoutError("429/timeout")
+        return {
+            "choices": [{"message": {"content": "{}"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "prompt_cache_hit_tokens": 8},
+        }
+
+    retry_tr = RetryTransport(_flaky, max_retries=3, base_delay=0.1, sleep_fn=sleeps.append)
+    metered_ds = build_cloud_model(
+        "deepseek",
+        "deepseek-flash",
+        counter=counter,
+        api_key="test-key",
+        base_transport=retry_tr,
+    )
+    assert metered_ds.complete([Message("user", "u"), Message("tool", "t")]) == "{}"
+    assert sleeps == [0.1, 0.2]
+    assert metered_ds.records[0]["usage"]["cached_input_tokens"] == 8
+
+    # 7. paper_tables prose-only drift & deterministic LaTeX/CSV export.
+    assert is_prose_english_drift("Сводка: host=node-01 status=ok metric_latency_ms=14.2") is False
+    assert (
+        is_prose_english_drift(
+            "Эльбрус (R2): autovacuum завершён, dead_tuples 1.11%, DNS-latency p50 1.13 ms."
+        )
+        is False
+    )
+    assert (
+        is_prose_english_drift("Summary of the incident: the system failed due to timeout error.")
+        is True
+    )
+    j_path = tmp_path / "mA_results.jsonl"
+    j_path.write_text(json.dumps(_mock_row("mA", "original", 1000)) + "\n", encoding="utf-8")
+    agg = aggregate_run_specs([("mA", j_path)])
+    assert "\\newcommand{\\MacroOriginalEnEffCtx}{100.0\\%}" in format_latex_macros(agg)
+    assert "mA,original,en" in format_csv(agg)

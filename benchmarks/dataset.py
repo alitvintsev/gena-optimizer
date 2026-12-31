@@ -336,11 +336,13 @@ def normalize_surface(value: str, *, category: str | None = None) -> str:
     if not cleaned.lower().startswith(("http://", "https://")):
         cleaned = cleaned.rstrip(".;").strip()
     if category == "numbers_units":
-        # Normalize Cyrillic/Latin Ampere homoglyph (U+0410 <-> U+0041) after whitespace.
+        # Normalize Cyrillic/Latin Ampere (U+0410) & Celsius (U+0421/U+0441) homoglyphs.
         cleaned = re.sub(r"(?<=\s)\u0410(?=$|\s)", "A", cleaned)
-        # Normalize English 'Ohm' <-> SI Omega symbol (U+03A9/U+2126); preserves Russian 'Ом'.
+        cleaned = re.sub(r"\u00b0[\u0421\u0441](?=$|[\s,;.)])", "\u00b0C", cleaned)
+        # Normalize English 'Ohm' <-> SI Omega (U+03A9/U+2126), including attached '8.75Ω'.
         cleaned = cleaned.replace("\u2126", "\u03a9")
-        cleaned = re.sub(r"(?<=\s)(?:Ohm|ohm|OHM)(?=$|\s)", "\u03a9", cleaned)
+        cleaned = re.sub(r"(?<=[\s\d])(?:Ohm|ohm|OHM)(?=$|\s)", "\u03a9", cleaned)
+        cleaned = re.sub(r"(?<=\d)\u03a9(?=$|\s)", " \u03a9", cleaned)
     if category not in _CASE_SENSITIVE_CATEGORIES:
         cleaned = cleaned.casefold()
     return cleaned
@@ -379,7 +381,7 @@ def _extract_json_field_candidates(answer: str) -> dict[str, list[str]] | None:
 
 
 def _matches_semantic_value(observed: str, expected: str, *, category: str | None) -> bool:
-    """Compare observed vs expected with strict literals and RU predicate inflection parity."""
+    """Compare observed vs expected with strict literals and RU/EN predicate inflection parity."""
     if normalize_surface(observed, category=category) == normalize_surface(
         expected, category=category
     ):
@@ -387,7 +389,7 @@ def _matches_semantic_value(observed: str, expected: str, *, category: str | Non
     if category == "negations_exceptions":
         low_exp = normalize_surface(expected, category=None)
         low_obs = normalize_surface(observed, category=None)
-        stem = _RU_PREDICATE_STEMS.get(low_exp)
+        stem = _RU_PREDICATE_STEMS.get(low_exp) or _EN_PREDICATE_STEMS.get(low_exp)
         if stem and re.fullmatch(stem, low_obs):
             return True
     return False
@@ -398,10 +400,29 @@ def _matches_forbidden(observed: str, forbidden_value: str, *, category: str | N
     norm_forb = normalize_surface(forbidden_value, category=category)
     if norm_obs == norm_forb:
         return True
-    if category == "numbers_units" and re.sub(r"(?<=\d),(?=\d)", ".", norm_obs) == re.sub(
-        r"(?<=\d),(?=\d)", ".", norm_forb
-    ):
-        return True
+    if category == "numbers_units":
+        dot_obs = re.sub(r"(?<=\d),(?=\d)", ".", norm_obs)
+        dot_forb = re.sub(r"(?<=\d),(?=\d)", ".", norm_forb)
+        if dot_obs == dot_forb:
+            return True
+        if dot_forb and re.search(
+            rf"(?<![A-Za-z\u0400-\u04ff0-9._-]){re.escape(dot_forb)}"
+            r"(?![A-Za-z\u0400-\u04ff0-9._-])",
+            dot_obs,
+        ):
+            return True
+    elif norm_forb and len(norm_forb) >= 2:
+        neg_guard = (
+            r"(?<!\bне )(?<!\bnot )"  # noqa: RUF001
+            if category == "negations_exceptions"
+            else ""
+        )
+        if re.search(
+            rf"{neg_guard}(?<![A-Za-z\u0400-\u04ff0-9._-]){re.escape(norm_forb)}"
+            r"(?![A-Za-z\u0400-\u04ff0-9._-])",
+            norm_obs,
+        ):
+            return True
     if category in _STRICT_LITERAL_CATEGORIES:
         return False
     low_obs = normalize_surface(observed, category=None)
@@ -435,7 +456,18 @@ def evaluate(
     # Exclude system instructions and trailing evaluation question so question text never
     # leaks into context_fact_recall or context_unassigned_recall.
     non_sys = [m for m in context if m.role != "system"]
-    hist_msgs = non_sys[:-1] if len(non_sys) > 1 and non_sys[-1].role == "user" else non_sys
+    label_q = str(label.get("question") or "").strip()
+    if len(non_sys) > 1 and non_sys[-1].role == "user":
+        hist_msgs = non_sys[:-1]
+    elif (
+        len(non_sys) == 1
+        and non_sys[0].role == "user"
+        and label_q
+        and non_sys[0].content.strip() == label_q
+    ):
+        hist_msgs = []
+    else:
+        hist_msgs = non_sys
     raw_hist_text = "\n".join(m.content for m in hist_msgs)
     norm_hist_text = _normalize_dashes(raw_hist_text.replace("\u00a0", " ").replace("\u202f", " "))
 

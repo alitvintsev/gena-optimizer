@@ -67,6 +67,7 @@ class CompactionScenario:
     verify_output_tokens: int = 120
     cache_mode: str = "warm"
     pre_cache_pruning: bool = False
+    rejection_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if self.older_tokens_en <= 0 or self.recent_tokens_en < 0:
@@ -84,6 +85,8 @@ class CompactionScenario:
             raise ValueError("overhead and reasoning tokens must be nonnegative")
         if self.cache_mode not in {"warm", "cold"}:
             raise ValueError("cache_mode must be 'warm' or 'cold'")
+        if not (0.0 <= self.rejection_rate < 1.0):
+            raise ValueError("rejection_rate must be in [0, 1)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +131,18 @@ class TrajectoryResult:
 
 # Illustrative published PAYG tariffs (USD / 1M tokens) checked for analytical modeling.
 PRESETS: dict[str, ModelTariff] = {
+    "deepseek_flash_offpeak": ModelTariff(
+        name="DeepSeek-Flash (off-peak, 50x cache)",
+        input_per_million=0.15,
+        output_per_million=0.60,
+        cached_input_per_million=0.003,
+    ),
+    "deepseek_v4_pro_offpeak": ModelTariff(
+        name="DeepSeek-V4-Pro (off-peak, 30x cache)",
+        input_per_million=0.66,
+        output_per_million=1.98,
+        cached_input_per_million=0.022,
+    ),
     "minimax_m31_flash": ModelTariff(
         name="MiniMax-M3.1-Flash",
         input_per_million=0.15,
@@ -135,7 +150,7 @@ PRESETS: dict[str, ModelTariff] = {
         cached_input_per_million=0.015,
     ),
     "deepseek_v3": ModelTariff(
-        name="DeepSeek-V3",
+        name="DeepSeek-V3 (legacy)",
         input_per_million=0.28,
         output_per_million=0.42,
         cached_input_per_million=0.028,
@@ -158,6 +173,12 @@ PRESETS: dict[str, ModelTariff] = {
         output_per_million=15.00,
         cached_input_per_million=0.30,
         cache_write_input_per_million=3.75,
+    ),
+    "gigachat_4_ultra": ModelTariff(
+        name="GigaChat-4-Ultra (cold-cache proxy)",
+        input_per_million=0.50,
+        output_per_million=1.50,
+        cached_input_per_million=0.50,
     ),
     "local_zero_api": ModelTariff(
         name="Local-Zero-API (XProvence / Masking)",
@@ -209,6 +230,11 @@ def compute_break_even(scenario: CompactionScenario) -> BreakEvenResult:
             + verify_out_tokens * scenario.summarizer.output_per_million
         ) / 1_000_000.0
 
+    # Rejected compactions (e.g., truncated_response / not_smaller) still bill summarizer tokens;
+    # achieving one accepted compaction costs an expected 1 / (1 - rejection_rate) attempts.
+    if scenario.rejection_rate > 0.0:
+        compaction_cost /= 1.0 - scenario.rejection_rate
+
     down = scenario.downstream
     if scenario.cache_mode == "cold":
         cache_penalty = 0.0
@@ -227,8 +253,14 @@ def compute_break_even(scenario: CompactionScenario) -> BreakEvenResult:
             cache_penalty = invalidated_tokens * max(0.0, write_delta) / 1_000_000.0
         per_turn_savings = (older_down - summary_down) * down.cached_input_per_million / 1_000_000.0
 
-    upfront = max(0.0, compaction_cost + cache_penalty)
-    k_star = math.inf if per_turn_savings <= 0 else upfront / per_turn_savings
+    # Keep upfront signed so pre_cache_pruning Turn-0 cache-write savings are never clipped.
+    upfront = compaction_cost + cache_penalty
+    if upfront <= 0.0:
+        k_star = 0.0
+    elif per_turn_savings <= 0.0:
+        k_star = math.inf
+    else:
+        k_star = upfront / per_turn_savings
     return BreakEvenResult(
         older_tokens_actual=older_down,
         recent_tokens_actual=recent_down,
@@ -253,6 +285,8 @@ def simulate_session(
     fertility_multiplier: float = 1.0,
     summarizer_fertility_multiplier: float | None = None,
     output_tokens_per_turn: int = 200,
+    output_fertility_exponent: float = 1.0,
+    rejection_rate: float = 0.0,
     min_savings_ratio: float = 0.0,
     cooldown_turns: int = 0,
     cache_mode: str = "warm",
@@ -264,6 +298,8 @@ def simulate_session(
 
     ``local_counter_underestimate`` models trigger lag when a local estimator (e.g.
     English ``chars/4``) undercounts real provider tokens by factor ``> 1.0``.
+    ``output_fertility_exponent`` in ``[0, 1]`` allows modeling sub-proportional output
+    length on high-fertility languages (arXiv:2612.13913).
     """
     if turns <= 0 or tokens_per_turn_en <= 0 or trigger_tokens <= 0:
         raise ValueError("turns, tokens_per_turn_en, and trigger_tokens must be positive")
@@ -271,6 +307,10 @@ def simulate_session(
         raise ValueError("compression_ratio must be in (0, 1)")
     if not (0.0 <= min_savings_ratio < 1.0) or cooldown_turns < 0:
         raise ValueError("min_savings_ratio must be in [0, 1) and cooldown_turns >= 0")
+    if not (0.0 <= rejection_rate < 1.0):
+        raise ValueError("rejection_rate must be in [0, 1)")
+    if not (0.0 <= output_fertility_exponent <= 1.0):
+        raise ValueError("output_fertility_exponent must be in [0, 1]")
     if cache_mode not in {"warm", "cold"}:
         raise ValueError("cache_mode must be 'warm' or 'cold'")
     if local_counter_underestimate <= 0:
@@ -279,7 +319,7 @@ def simulate_session(
         raise ValueError("summarizer_fertility_multiplier must be positive")
 
     turn_tokens = round(tokens_per_turn_en * fertility_multiplier)
-    turn_output = round(output_tokens_per_turn * fertility_multiplier)
+    turn_output = round(output_tokens_per_turn * (fertility_multiplier**output_fertility_exponent))
     sum_fertility_scale = (
         summarizer_fertility_multiplier / fertility_multiplier
         if summarizer_fertility_multiplier is not None
@@ -322,12 +362,14 @@ def simulate_session(
             recent_slice = compact_history[split:]
             summary_tokens = max(1, round(older_tokens * compression_ratio))
 
-            # Charge summarizer regardless of acceptance/rejection (using its own fertility)
+            # Charge summarizer regardless of acceptance/rejection (using its own fertility
+            # and expected retry multiplier 1 / (1 - rejection_rate) for truncation waste).
             sum_in = summarizer_overhead_tokens + older_tokens * sum_fertility_scale
             sum_out = summary_tokens * sum_fertility_scale + reasoning_tokens
-            compact_cost += (
+            attempt_cost = (
                 sum_in * summarizer.input_per_million + sum_out * summarizer.output_per_million
             ) / 1_000_000.0
+            compact_cost += attempt_cost / (1.0 - rejection_rate)
 
             candidate_total = summary_tokens + sum(recent_slice)
             savings_ratio = (compact_total - candidate_total) / compact_total
@@ -384,10 +426,31 @@ def build_reference_report() -> dict[str, object]:
     """Generate the analytical K* reference tables for Stage A / Gate 0."""
     matrix_rows = []
     pairings = [
+        (
+            "same-model DeepSeek-Flash (off-peak, 50x cache)",
+            "deepseek_flash_offpeak",
+            "deepseek_flash_offpeak",
+            0,
+            False,
+        ),
+        (
+            "same-model DeepSeek-V4-Pro (off-peak, 30x cache)",
+            "deepseek_v4_pro_offpeak",
+            "deepseek_v4_pro_offpeak",
+            0,
+            False,
+        ),
         ("same-model MiniMax-M3.1-Flash", "minimax_m31_flash", "minimax_m31_flash", 40, False),
-        ("same-model DeepSeek-V3", "deepseek_v3", "deepseek_v3", 0, False),
+        ("same-model DeepSeek-V3 (legacy)", "deepseek_v3", "deepseek_v3", 0, False),
         ("same-model GPT-4.1", "gpt_4_1", "gpt_4_1", 0, False),
         ("same-model Claude-Sonnet", "claude_sonnet", "claude_sonnet", 0, False),
+        (
+            "asymmetric DeepSeek-Flash -> DeepSeek-V4-Pro",
+            "deepseek_flash_offpeak",
+            "deepseek_v4_pro_offpeak",
+            0,
+            False,
+        ),
         ("asymmetric GPT-4o-mini -> GPT-4.1", "gpt_4o_mini", "gpt_4_1", 0, False),
         ("asymmetric MiniMax -> Claude-Sonnet", "minimax_m31_flash", "claude_sonnet", 40, False),
         ("local $0 extractive -> GPT-4.1 (post-cache)", "local_zero_api", "gpt_4_1", 0, False),
@@ -490,9 +553,80 @@ def build_reference_report() -> dict[str, object]:
         cooldown_turns=6,
         cache_mode="warm",
     )
+    # Real cross-lingual ROI mechanisms (equal f_sum==f_down cancels in single-event K*):
+    # (1) truncation rejection overhead 1/(1 - TrRej), (2) asymmetric f_sum != f_down,
+    # (3) multi-turn trigger/invalidation frequency under a fixed token threshold.
+    rejection_rows = []
+    for rej in (0.0, 0.25, 0.50, 0.70):
+        ds_warm = compute_break_even(
+            CompactionScenario(
+                older_tokens_en=10_000,
+                recent_tokens_en=2_000,
+                compression_ratio=0.50,
+                summarizer=PRESETS["deepseek_flash_offpeak"],
+                downstream=PRESETS["deepseek_flash_offpeak"],
+                fertility_multiplier=1.51,
+                cache_mode="warm",
+                rejection_rate=rej,
+            )
+        )
+        gpt_warm = compute_break_even(
+            CompactionScenario(
+                older_tokens_en=10_000,
+                recent_tokens_en=2_000,
+                compression_ratio=0.50,
+                summarizer=PRESETS["gpt_4_1"],
+                downstream=PRESETS["gpt_4_1"],
+                fertility_multiplier=1.51,
+                cache_mode="warm",
+                rejection_rate=rej,
+            )
+        )
+        rejection_rows.append(
+            {
+                "rejection_rate": rej,
+                "k_warm_deepseek_flash_50x": round(ds_warm.break_even_turns_k, 1),
+                "k_warm_gpt_4_1": round(gpt_warm.break_even_turns_k, 1),
+            }
+        )
+
+    traj_en = simulate_session(
+        turns=25,
+        tokens_per_turn_en=800,
+        trigger_tokens=10_000,
+        keep_recent_turns=4,
+        compression_ratio=0.35,
+        summarizer=PRESETS["deepseek_v4_pro_offpeak"],
+        downstream=PRESETS["deepseek_v4_pro_offpeak"],
+        fertility_multiplier=1.00,
+        output_fertility_exponent=0.5,
+        min_savings_ratio=0.20,
+        cooldown_turns=4,
+        cache_mode="warm",
+    )
+    traj_ru = simulate_session(
+        turns=25,
+        tokens_per_turn_en=800,
+        trigger_tokens=10_000,
+        keep_recent_turns=4,
+        compression_ratio=0.35,
+        summarizer=PRESETS["deepseek_v4_pro_offpeak"],
+        downstream=PRESETS["deepseek_v4_pro_offpeak"],
+        fertility_multiplier=1.51,
+        output_fertility_exponent=0.5,
+        min_savings_ratio=0.20,
+        cooldown_turns=4,
+        cache_mode="warm",
+    )
+
     return {
         "k_star_matrix_ru_151": matrix_rows,
         "fertility_sensitivity_minimax_4k": fertility_rows,
+        "rejection_rate_sensitivity_r50": rejection_rows,
+        "trajectory_fixed_threshold_en_vs_ru": {
+            "en": {**asdict(traj_en), "roi_savings_ratio": round(traj_en.roi_savings_ratio, 4)},
+            "ru": {**asdict(traj_ru), "roi_savings_ratio": round(traj_ru.roi_savings_ratio, 4)},
+        },
         "trajectory_thrashing_same_model": {
             **asdict(thrashing),
             "roi_savings_ratio": round(thrashing.roi_savings_ratio, 4),
@@ -523,7 +657,7 @@ def format_markdown(report: dict[str, object]) -> str:
         )
     lines += [
         "",
-        "## 2. Cyrillic fertility sensitivity (MiniMax same-model, L_EN=4k, r=0.50)",
+        "## 2. Single-event fertility scaling (equal f_sum==f_down cancels in K*, inflates USD)",
         "",
         "| Profile | f | Older tokens | Compaction USD | Cache penalty USD | K* cold | K* warm |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -534,12 +668,33 @@ def format_markdown(report: dict[str, object]) -> str:
             f"{row['compaction_cost_usd']:.6f} | {row['cache_penalty_usd']:.6f} | "
             f"{row['k_cold']} | **{row['k_warm']}** |"
         )
+    lines += [
+        "",
+        "## 3. True cross-lingual K* driver: truncation/rejection overhead 1/(1 - TrRej) (r=0.50)",
+        "",
+        "| TrRej (rejection_rate) | K* warm DeepSeek-Flash (50x) | K* warm GPT-4.1 (4x) |",
+        "| ---: | ---: | ---: |",
+    ]
+    for row in report["rejection_rate_sensitivity_r50"]:  # type: ignore[attr-defined]
+        lines.append(
+            f"| {row['rejection_rate']:.0%} | **{row['k_warm_deepseek_flash_50x']}** | "
+            f"**{row['k_warm_gpt_4_1']}** |"
+        )
+    t_en_ru = report["trajectory_fixed_threshold_en_vs_ru"]
+    t_en = t_en_ru["en"]  # type: ignore[index]
+    t_ru = t_en_ru["ru"]  # type: ignore[index]
     t_bad = report["trajectory_thrashing_same_model"]
     t_good = report["trajectory_stabilized_asymmetric"]
     lines += [
         "",
-        "## 3. 25-turn RU session simulation (thrashing vs stabilized asymmetric)",
+        "## 4. Multi-turn trajectory simulations (fixed threshold RU vs EN; thrashing vs stable)",
         "",
+        (
+            "- **Fixed threshold 10k (DeepSeek-V4-Pro 30x cache, 25 turns, r=0.35):** "
+            f"EN triggers={t_en['compaction_triggers']} (ROI={t_en['roi_savings_ratio']:.1%}) vs "
+            f"RU (f=1.51) triggers={t_ru['compaction_triggers']} "
+            f"(ROI={t_ru['roi_savings_ratio']:.1%})."
+        ),
         (
             "- **Thrashing same-model (r=0.80, no hysteresis):** "
             f"triggers={t_bad['compaction_triggers']}, "

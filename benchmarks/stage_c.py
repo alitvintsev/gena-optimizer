@@ -75,13 +75,12 @@ from .run import ANSWER_INSTRUCTIONS, ROOT, code_fingerprint
 
 STAGE_C_VERSION = "stagec-ru-en-rolling-v2"
 
-# Exact 1:1 semantic mirror of ANSWER_INSTRUCTIONS (benchmarks/run.py).
+# Exact 1:1 semantic & length-balanced mirror of ANSWER_INSTRUCTIONS (244 chars EN vs 239 chars RU).
 ANSWER_INSTRUCTIONS_RU = (
-    "Отвечай на финальный вопрос, используя только факты из диалога. "
-    "Верни строго один JSON-объект со строковыми значениями и только запрошенными полями. "
-    "Копируй точные числа, единицы измерения, идентификаторы, URL и код, когда просят. "
-    "Используй самые последние исправления; не выдумывай отсутствующие факты. "
-    "Без пояснений и лишнего текста."
+    "Отвечай на последний вопрос только по диалогу. Верни только JSON-объект "
+    "с запрошенными полями и строковыми значениями. Копируй точные числа, "
+    "единицы, ID, URL и код, когда просят. Учитывай последние правки; "
+    "не выдумывай отсутствующие факты."
 )
 
 # Symmetric RU/EN salience-focused compaction prompts (Phase 1 prompt-only control:
@@ -1848,6 +1847,7 @@ def build_stage_c_suite(
         custom_patterns: dict[str, str] = spec.get("context_patterns", {})
         label_entry: dict[str, Any] = {
             "id": spec["id"],
+            "question": spec["question"],
             "unanswerable": bool(spec["unanswerable"]),
             "reference_answer": dict(spec["reference"]),
             "required_facts": [
@@ -1870,19 +1870,81 @@ def build_stage_c_suite(
     return sessions, labels
 
 
+def load_stage_c_sessions_jsonl(
+    path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
+    """Load an external Stage C evaluation suite from a JSONL file and return its SHA-256."""
+    raw_bytes = path.read_bytes()
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    sessions: list[dict[str, Any]] = []
+    labels: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
+    req_sess = (
+        "id",
+        "language",
+        "category",
+        "fact_source",
+        "gold_intro_round",
+        "unanswerable",
+        "rounds",
+        "question",
+    )
+    req_lbl = ("id", "unanswerable", "reference_answer", "required_facts", "forbidden_claims")
+    for line_no, raw_line in enumerate(raw_bytes.decode("utf-8").splitlines(), 1):
+        if not raw_line.strip():
+            continue
+        item = json.loads(raw_line)
+        if not isinstance(item, dict) or "session" not in item or "label" not in item:
+            raise ValueError(f"{path.name}:{line_no}: expected JSON object with 'session'/'label'")
+        sess = dict(item["session"])
+        lbl = dict(item["label"])
+        missing_s = [k for k in req_sess if k not in sess]
+        missing_l = [k for k in req_lbl if k not in lbl]
+        if missing_s or missing_l:
+            raise ValueError(
+                f"{path.name}:{line_no}: missing keys session={missing_s} label={missing_l}"
+            )
+        sid = str(sess["id"])
+        if sid != str(lbl["id"]):
+            raise ValueError(f"{path.name}:{line_no}: session.id != label.id ({sid!r})")
+        if sid in seen_ids:
+            raise ValueError(f"{path.name}:{line_no}: duplicate session id {sid!r}")
+        seen_ids.add(sid)
+        lbl.setdefault("question", sess["question"])
+        sessions.append(sess)
+        labels[sid] = lbl
+    if not sessions:
+        raise ValueError(f"{path.name}: no sessions loaded")
+    return sessions, labels, file_sha
+
+
 def _select_stage_c_stratified(sessions: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """Select balanced RU/EN sessions interleaved across tool_only (R1/R2/R3), xturn, and unans."""
+    """Select balanced RU/EN sessions interleaved across fact_source and gold_intro_round."""
     half_ru = max(1, (limit + 1) // 2)
     half_en = limit - half_ru
-    # Per-language order (indices 0..11):
-    # 0=tool-num-r1, 6=xturn-1, 9=unans-r1, 2=tool-policy-r2, 4=tool-eid-r3,
-    # 7=xturn-2, 10=unans-r2, 1=tool-eid-r1, 3=tool-num-r2, 5=tool-policy-r3,
-    # 8=xturn-3, 11=unans-r3
-    order = (0, 6, 9, 2, 4, 7, 10, 1, 3, 5, 8, 11)
+    # Preserve exact Stage C v2 dev ordering for the built-in 12-per-language suite.
+    builtin_order = (0, 6, 9, 2, 4, 7, 10, 1, 3, 5, 8, 11)
     selected: list[dict[str, Any]] = []
     for lang, quota in (("ru", half_ru), ("en", half_en)):
         lang_sess = [s for s in sessions if s["language"] == lang]
-        ranked = [lang_sess[i] for i in order if i < len(lang_sess)]
+        if len(lang_sess) == 12 and all(str(s["id"]).startswith("stagec-") for s in lang_sess):
+            ranked = [lang_sess[i] for i in builtin_order]
+        else:
+            # General round-robin stratification across (fact_source, gold_intro_round).
+            buckets: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            for s in lang_sess:
+                key = (str(s.get("fact_source", "")), int(s.get("gold_intro_round", 1)))
+                buckets.setdefault(key, []).append(s)
+            bucket_keys = sorted(buckets)
+            ranked = []
+            while len(ranked) < len(lang_sess):
+                progressed = False
+                for key in bucket_keys:
+                    if buckets[key]:
+                        ranked.append(buckets[key].pop(0))
+                        progressed = True
+                if not progressed:
+                    break
         selected.extend(ranked[:quota])
     return selected
 
@@ -1999,31 +2061,42 @@ def prepare_stage_c_session(
             elif mode == "observation_masking":
                 if tokens_before_round > trigger_tokens:
                     rolling = apply_observation_masking(
-                        rolling, keep_recent=keep_recent, roles=frozenset({"tool"})
+                        rolling,
+                        keep_recent=keep_recent,
+                        roles=frozenset({"tool"}),
+                        localized=True,
+                        preserve_tool_pairs=True,
                     )
                     r_comp_status, r_comp_reason = "accepted", "observation_masking"
             else:
                 if summarizer is None:
                     raise ValueError(f"mode {mode!r} requires a summarizer model")
                 is_hybrid_mask = mode in {"mask_compact_rel", "mask_state_delta_rel"}
+                compactor_input = rolling
                 active_tokens = tokens_before_round
                 masked_sufficient = False
                 if is_hybrid_mask and tokens_before_round > trigger_tokens:
-                    rolling = apply_observation_masking(
+                    masked_rolling = apply_observation_masking(
                         rolling,
                         keep_recent=keep_recent,
                         roles=frozenset({"tool"}),
                         localized=True,
+                        preserve_tool_pairs=True,
                     )
-                    active_tokens = count_message_tokens(rolling, counter)
+                    active_tokens = count_message_tokens(masked_rolling, counter)
                     if active_tokens <= trigger_tokens:
+                        rolling = masked_rolling
                         r_comp_status = "accepted"
                         r_comp_reason = "observation_masking_sufficient"
+                        compaction_reasons.append("observation_masking_sufficient")
                         masked_sufficient = True
+                    else:
+                        # Keep rolling unmutated until LLM compaction accepts (atomic fallback).
+                        compactor_input = masked_rolling
                 if active_tokens > trigger_tokens:
                     compactions_triggered += 1
                     r_older_tok = _older_split_tokens(
-                        rolling,
+                        compactor_input,
                         keep_recent=keep_recent,
                         preserve_tool_pairs=True,
                         counter=counter,
@@ -2085,7 +2158,7 @@ def prepare_stage_c_session(
                         ensure_alternating_roles=ensure_alternating_roles,
                         token_counter=counter,
                     )
-                    comp_res = compactor.run(rolling)
+                    comp_res = compactor.run(compactor_input)
                     r_comp_status, r_comp_reason = comp_res.status, comp_res.reason
                     compaction_reasons.append(comp_res.reason)
                     if comp_res.candidate_summary is not None:
@@ -2205,6 +2278,7 @@ def prepare_stage_c_session(
     return {
         "id": session["id"],
         "mode": mode,
+        "summarizer_model": summarizer.name if summarizer is not None else None,
         "error": error,
         "compactions_triggered": compactions_triggered,
         "compactions_accepted": compactions_accepted,
@@ -2228,6 +2302,7 @@ def answer_stage_c_session(
     counter: TokenCounter,
     answer_max_tokens: int = 512,
     server_num_ctx: int | None = None,
+    tool_drop_min_ratio: float = 0.65,
 ) -> dict[str, Any]:
     """Pass 2: run downstream answers on prepared probes and compute full Stage C metrics."""
     if downstream is not None:
@@ -2271,7 +2346,7 @@ def answer_stage_c_session(
                             elif (
                                 has_tool
                                 and raw_tok_r >= 3500
-                                and ptok < int(0.65 * raw_tok_r)
+                                and ptok < int(tool_drop_min_ratio * raw_tok_r)
                                 and (
                                     prev_orig_prompt_tokens is not None
                                     or r_idx == len(prepared["prepared_rounds"])
@@ -2368,6 +2443,22 @@ def answer_stage_c_session(
         [*prepared["sum_calls"], *down_calls],
         key=lambda rec: (int(rec.get("round", 0)), 0 if rec.get("stage") == "summary" else 1),
     )
+    final_round_num = (
+        int(prepared["prepared_rounds"][-1]["round"]) if prepared["prepared_rounds"] else None
+    )
+    final_down_calls = [
+        rec
+        for rec in down_calls
+        if final_round_num is not None and rec.get("round") == final_round_num
+    ]
+    final_round_usage = (
+        aggregate_records(final_down_calls)["usage"]
+        if (error is None and final_down_calls)
+        else None
+    )
+    mask_suf_rounds = sum(
+        1 for t in round_traces if t.get("compaction_reason") == "observation_masking_sufficient"
+    )
     total_latency = float(prepared["pass1_latency_seconds"]) + (time.perf_counter() - started)
     comp_trig = int(prepared["compactions_triggered"])
     comp_acc = int(prepared["compactions_accepted"])
@@ -2381,6 +2472,8 @@ def answer_stage_c_session(
         "gold_intro_round": gold_intro,
         "unanswerable": session["unanswerable"],
         "mode": mode,
+        "summarizer_model": prepared.get("summarizer_model"),
+        "downstream_model": downstream.name if downstream is not None else None,
         "query_aware": mode in {"bm25_select", "dense_select"},
         "oracle_query": False,
         "error": error,
@@ -2390,12 +2483,14 @@ def answer_stage_c_session(
         "compactions_triggered": comp_trig,
         "compactions_accepted": comp_acc,
         "compactions_rejected": comp_rej,
+        "mask_sufficient_rounds": mask_suf_rounds,
         "all_compactions_accepted": (error is None and comp_trig > 0 and comp_rej == 0),
         "any_compaction_accepted": (error is None and comp_acc > 0),
         "compaction_reasons": prepared["compaction_reasons"],
         "active_summary_text": prepared["active_summary_text"],
         "candidate_summaries": prepared["candidate_summaries"],
         "round_traces": round_traces,
+        "final_round_usage": final_round_usage,
         "answer": final_answer,
         "scenario_latency_seconds": total_latency,
         "call_records": tagged_calls,
@@ -2421,6 +2516,7 @@ def run_stage_c_session(
     ensure_alternating_roles: bool = False,
     answer_max_tokens: int = 512,
     server_num_ctx: int | None = None,
+    tool_drop_min_ratio: float = 0.65,
 ) -> dict[str, Any]:
     """Execute one 3-round rolling session (equivalent to Pass 1 + Pass 2)."""
     prepared = prepare_stage_c_session(
@@ -2445,19 +2541,56 @@ def run_stage_c_session(
         counter=counter,
         answer_max_tokens=answer_max_tokens,
         server_num_ctx=server_num_ctx,
+        tool_drop_min_ratio=tool_drop_min_ratio,
     )
 
 
+def _row_baseline_model_key(row: dict[str, Any]) -> str | None:
+    """Return the downstream model key used to pair each row with its original baseline."""
+    if row.get("_model") is not None:
+        return str(row["_model"])
+    if row.get("downstream_model") is not None:
+        return str(row["downstream_model"])
+    for rec in row.get("call_records", []):
+        if rec.get("stage") == "downstream" and rec.get("model") is not None:
+            return str(rec["model"])
+    return None
+
+
+def _final_round_down_input_tokens(row: dict[str, Any]) -> int | None:
+    """Extract final-round downstream input tokens (independent of gold_intro_round)."""
+    fru = row.get("final_round_usage")
+    if isinstance(fru, dict) and fru.get("input_tokens") is not None:
+        return int(fru["input_tokens"])
+    down_recs = [
+        rec
+        for rec in row.get("call_records", [])
+        if rec.get("stage") == "downstream" and rec.get("usage") is not None
+    ]
+    if not down_recs:
+        return None
+    max_round = max(int(rec.get("round", 0)) for rec in down_recs)
+    final_recs = [rec for rec in down_recs if int(rec.get("round", 0)) == max_round]
+    return sum(int(rec["usage"]["input_tokens"]) for rec in final_recs)
+
+
 def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize Stage C rolling results with strict ITT vs complete-case and round-level splits."""
-    orig_by_id: dict[str, dict[str, Any]] = {}
+    """Summarize Stage C results with strict ITT, StrictGold EffComp, and model-safe baselines."""
+    orig_by_key: dict[tuple[str | None, str], dict[str, Any]] = {}
     for r in rows:
         if r["mode"] == "original" and r["error"] is None and r.get("usage") is not None:
+            pair_key = (_row_baseline_model_key(r), str(r["id"]))
+            if pair_key in orig_by_key:
+                raise ValueError(
+                    f"duplicate original baseline for model={pair_key[0]!r}, id={pair_key[1]!r}; "
+                    "tag pooled runs with distinct '_model' values"
+                )
             down_usage = r.get("by_stage", {}).get("downstream", {}).get("usage")
-            orig_by_id[r["id"]] = {
+            orig_by_key[pair_key] = {
                 "total_in": r["usage"]["input_tokens"],
                 "total_out": r["usage"]["output_tokens"],
                 "down_in": down_usage["input_tokens"] if down_usage is not None else None,
+                "final_down_in": _final_round_down_input_tokens(r),
             }
 
     def _agg(group: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2532,14 +2665,31 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             else None
         )
 
-        # Unanswerable memory vs amnesia diagnostic (overall + accepted-compaction slices).
-        unassigned_vals = [
-            r["context_unassigned_recall"]
+        # Unanswerable memory vs amnesia diagnostic: strict ITT (errors=0.0) + Complete-Case.
+        unassigned_eligible = [
+            r
+            for r in unans
+            if r["error"] is not None or r.get("context_unassigned_recall") is not None
+        ]
+        unassigned_completed = [
+            r
             for r in unans
             if r["error"] is None and r.get("context_unassigned_recall") is not None
         ]
         context_unassigned_recall = (
-            sum(unassigned_vals) / len(unassigned_vals) if unassigned_vals else None
+            sum(
+                0.0 if r["error"] is not None else float(r["context_unassigned_recall"] or 0.0)
+                for r in unassigned_eligible
+            )
+            / len(unassigned_eligible)
+            if unassigned_eligible
+            else None
+        )
+        completed_unassigned_recall = (
+            sum(float(r["context_unassigned_recall"]) for r in unassigned_completed)
+            / len(unassigned_completed)
+            if unassigned_completed
+            else None
         )
         any_acc_unans_vals = [
             r["context_unassigned_recall"]
@@ -2552,20 +2702,41 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             if r.get("all_compactions_accepted") and r.get("context_unassigned_recall") is not None
         ]
 
-        # Budget-conditioned effective compaction accuracy (prevents fallback masking):
-        # credits a compacted LLM session only when LocSav >= 50% and either >=2 compactions
-        # accepted or all triggered compactions accepted (for hybrid mask-then-compact).
+        # Budget-conditioned StrictGold effective compaction accuracy (prevents fallback masking):
+        # 1) Uniform LocSav >= 50% for EVERY compressing mode (mode != "original").
+        # 2) For LLM/hybrid modes, credits observation_masking_sufficient rounds alongside
+        #    accepted LLM compactions: eff_events = acc + mask_suf (>=2, or >=1 with rej==0).
+        # 3) StrictGold: at least one accepted compression occurred at round >= gold_intro_round
+        #    so uncompacted R3 gold/unassigned turns never leak into EffCtx / EffSem / EffUnasCtx.
         def _is_eff_compacted(row: dict[str, Any]) -> bool:
             if row["error"] is not None:
                 return False
-            if row["mode"] not in STAGE_C_LLM_MODES:
+            if row["mode"] == "original":
                 return True
             loc_sav = row.get("local_saved_ratio")
+            if loc_sav is None or float(loc_sav) < 0.50:
+                return False
+            if row["mode"] not in STAGE_C_LLM_MODES:
+                return True
+            traces = row.get("round_traces", [])
+            mask_suf = sum(
+                1 for t in traces if t.get("compaction_reason") == "observation_masking_sufficient"
+            )
             acc = int(row.get("compactions_accepted", 0))
-            trig = int(row.get("compactions_triggered", 0))
             rej = int(row.get("compactions_rejected", 0))
-            effective_compaction = acc >= 2 or (trig >= 1 and rej == 0)
-            return effective_compaction and loc_sav is not None and float(loc_sav) >= 0.50
+            eff_events = acc + mask_suf
+            if not (eff_events >= 2 or (eff_events >= 1 and rej == 0)):
+                return False
+            if traces:
+                gold_intro = int(row.get("gold_intro_round", 1))
+                gold_compacted = any(
+                    t.get("compaction_status") == "accepted"
+                    for t in traces
+                    if int(t.get("round", 0)) >= gold_intro
+                )
+                if not gold_compacted:
+                    return False
+            return True
 
         eff_comp_sem_acc = (
             sum(bool(r["semantic_correct"]) and _is_eff_compacted(r) for r in ans) / len(ans)
@@ -2639,23 +2810,31 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             else None
         )
 
-        # Strictly error-free matched economics (no phantom savings from crashes).
+        # Strictly error-free, model-matched economics (no cross-model clobbering or phantom gains).
         matched = [
             r
             for r in group
-            if r["error"] is None and r["id"] in orig_by_id and r.get("usage") is not None
+            if r["error"] is None
+            and (_row_baseline_model_key(r), str(r["id"])) in orig_by_key
+            and r.get("usage") is not None
         ]
-        net_in_before = sum(orig_by_id[r["id"]]["total_in"] for r in matched)
+        net_in_before = sum(
+            orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"] for r in matched
+        )
         net_in_after = sum(r["usage"]["input_tokens"] for r in matched)
         net_tot_before = sum(
-            orig_by_id[r["id"]]["total_in"] + orig_by_id[r["id"]]["total_out"] for r in matched
+            orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"]
+            + orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_out"]
+            for r in matched
         )
         net_tot_after = sum(
             r["usage"]["input_tokens"] + r["usage"]["output_tokens"] for r in matched
         )
         # Weighted cost savings using a 1:3 input:output billing ratio proxy.
         net_w_before = sum(
-            orig_by_id[r["id"]]["total_in"] + 3 * orig_by_id[r["id"]]["total_out"] for r in matched
+            orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"]
+            + 3 * orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_out"]
+            for r in matched
         )
         net_w_after = sum(
             r["usage"]["input_tokens"] + 3 * r["usage"]["output_tokens"] for r in matched
@@ -2663,23 +2842,49 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         down_matched = [
             r
             for r in matched
-            if orig_by_id[r["id"]]["down_in"] is not None
+            if orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["down_in"] is not None
             and r.get("by_stage", {}).get("downstream", {}).get("usage") is not None
         ]
-        down_before = sum(orig_by_id[r["id"]]["down_in"] for r in down_matched)
+        down_before = sum(
+            orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["down_in"] for r in down_matched
+        )
         down_after = sum(r["by_stage"]["downstream"]["usage"]["input_tokens"] for r in down_matched)
         session_real_savs = [
-            (orig_by_id[r["id"]]["down_in"] - r["by_stage"]["downstream"]["usage"]["input_tokens"])
-            / orig_by_id[r["id"]]["down_in"]
+            (
+                orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["down_in"]
+                - r["by_stage"]["downstream"]["usage"]["input_tokens"]
+            )
+            / orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["down_in"]
             for r in down_matched
-            if orig_by_id[r["id"]]["down_in"]
+            if orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["down_in"]
         ]
         session_net_in_savs = [
-            (orig_by_id[r["id"]]["total_in"] - r["usage"]["input_tokens"])
-            / orig_by_id[r["id"]]["total_in"]
+            (
+                orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"]
+                - r["usage"]["input_tokens"]
+            )
+            / orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"]
             for r in matched
-            if orig_by_id[r["id"]]["total_in"]
+            if orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["total_in"]
         ]
+        # Final-round-only economics (R3 single answer, free of gold_intro_round 3-vs-1 confound).
+        final_matched = [
+            (
+                orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["final_down_in"],
+                _final_round_down_input_tokens(r),
+                int(
+                    (r.get("by_stage", {}).get("summary", {}).get("usage") or {}).get(
+                        "input_tokens", 0
+                    )
+                ),
+            )
+            for r in matched
+            if orig_by_key[(_row_baseline_model_key(r), str(r["id"]))]["final_down_in"] is not None
+            and _final_round_down_input_tokens(r) is not None
+        ]
+        final_down_before = sum(orig_f for orig_f, _, _ in final_matched)
+        final_down_after = sum(comp_f for _, comp_f, _ in final_matched)
+        final_net_after = sum(comp_f + sum_in for _, comp_f, sum_in in final_matched)
 
         known_loc = [
             r
@@ -2693,8 +2898,20 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         calls = [rec for r in group for rec in r["call_records"]]
         reasons = Counter(reason for r in group for reason in r.get("compaction_reasons", []))
         comp_trig_total = sum(r["compactions_triggered"] for r in group)
+        mask_suf_total = sum(
+            sum(
+                1
+                for t in r.get("round_traces", [])
+                if t.get("compaction_reason") == "observation_masking_sufficient"
+            )
+            for r in group
+        )
+        total_rounds = sum(len(r.get("round_traces", [])) for r in group)
         trunc_rej_rate = (
             reasons.get("truncated_response", 0) / comp_trig_total if comp_trig_total else 0.0
+        )
+        trunc_per_round = (
+            reasons.get("truncated_response", 0) / total_rounds if total_rounds else 0.0
         )
         return {
             "n": n,
@@ -2755,6 +2972,7 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 sum(bool(r["abstention_correct"]) for r in unans) / len(unans) if unans else None
             ),
             "context_unassigned_recall": context_unassigned_recall,
+            "completed_unassigned_recall": completed_unassigned_recall,
             "any_accepted_unassigned_recall": (
                 sum(any_acc_unans_vals) / len(any_acc_unans_vals) if any_acc_unans_vals else None
             ),
@@ -2767,7 +2985,10 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "compactions_triggered": comp_trig_total,
             "compactions_accepted": sum(r["compactions_accepted"] for r in group),
             "compactions_rejected": sum(r["compactions_rejected"] for r in group),
+            "mask_sufficient_rounds": mask_suf_total,
+            "total_rounds": total_rounds,
             "truncation_rejection_rate": trunc_rej_rate,
+            "truncation_per_total_round": trunc_per_round,
             "compaction_reasons": dict(reasons),
             "r1_to_r3_ctx_retention": r1_to_r3_ctx,
             "r1_to_r3_sem_retention": r1_to_r3_sem,
@@ -2784,6 +3005,16 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
             ),
             "mean_session_net_input_saved_ratio": (
                 sum(session_net_in_savs) / len(session_net_in_savs) if session_net_in_savs else None
+            ),
+            "final_round_real_saved_ratio": (
+                (final_down_before - final_down_after) / final_down_before
+                if final_down_before
+                else None
+            ),
+            "final_round_net_input_saved_ratio": (
+                (final_down_before - final_net_after) / final_down_before
+                if final_down_before
+                else None
             ),
             "net_total_saved_ratio": (
                 (net_tot_before - net_tot_after) / net_tot_before if net_tot_before else None
@@ -2819,7 +3050,7 @@ def format_stage_c_markdown(summary: dict[str, Any], *, live: bool) -> str:
         "Real local/live rolling run." if live else "OFFLINE ZERO-COST CHECK (no LLM calls).",
         "",
         "| Mode / Lang | n | Err | Ctx(ITT) | EffCtx | Tool-Only | Cross-Turn | "
-        "SemAcc | EffSem | Abst | UnasCtx | Forb(all) | Unsup | Trig/Acc/Rej | "
+        "SemAcc | EffSem | Abst | UnasCtx | Forb(ans) | Unsup | Trig/Acc/Rej | "
         "LocSav | RealSav | NetInSav |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
         "---: | :---: | ---: | ---: | ---: |",
@@ -2891,11 +3122,14 @@ def run_stage_c(
     *,
     modes: tuple[str, ...] = STAGE_C_ZERO_MODES,
     limit: int | None = None,
+    sessions_file: Path | None = None,
     noise_blocks_per_round: int = 14,
     noise_style: str = "telemetry",
     randomize_fact_position: bool = False,
     position_seed: int = 2027,
     trigger_tokens: int = 1200,
+    trigger_tokens_ru: int | None = None,
+    trigger_tokens_en: int | None = None,
     summarizer: MeteredModel | None = None,
     downstream: MeteredModel | None = None,
     embedder: Embedder | None = None,
@@ -2916,12 +3150,17 @@ def run_stage_c(
 ) -> dict[str, Any]:
     active_counter = counter or calibrated_script_counter(counter_preset)
     kv_isolated = cache_flush is not None or pass2_cache_flush is not None
-    sessions, labels = build_stage_c_suite(
-        noise_blocks_per_round=noise_blocks_per_round,
-        noise_style=noise_style,
-        randomize_fact_position=randomize_fact_position,
-        position_seed=position_seed,
-    )
+    tool_drop_min_ratio = 0.35 if counter_preset == "conservative" else 0.65
+    sessions_file_sha256: str | None = None
+    if sessions_file is not None:
+        sessions, labels, sessions_file_sha256 = load_stage_c_sessions_jsonl(sessions_file)
+    else:
+        sessions, labels = build_stage_c_suite(
+            noise_blocks_per_round=noise_blocks_per_round,
+            noise_style=noise_style,
+            randomize_fact_position=randomize_fact_position,
+            position_seed=position_seed,
+        )
     ds_sha = stage_c_fingerprint(sessions, labels)
     if limit is not None:
         if limit <= 0:
@@ -2930,9 +3169,17 @@ def run_stage_c(
     else:
         selected = sessions
 
+    def _trigger_for(sess: dict[str, Any]) -> int:
+        if sess["language"] == "ru" and trigger_tokens_ru is not None:
+            return trigger_tokens_ru
+        if sess["language"] == "en" and trigger_tokens_en is not None:
+            return trigger_tokens_en
+        return trigger_tokens
+
     meta_signature = {
         "dataset_version": STAGE_C_VERSION,
         "dataset_sha256": ds_sha,
+        "sessions_file_sha256": sessions_file_sha256,
         "scoring_and_code_sha256": code_fingerprint(),
         "live": live,
         "noise_blocks_per_round": noise_blocks_per_round,
@@ -2940,22 +3187,29 @@ def run_stage_c(
         "randomize_fact_position": randomize_fact_position,
         "position_seed": position_seed if randomize_fact_position else None,
         "trigger_tokens": trigger_tokens,
+        "trigger_tokens_ru": trigger_tokens_ru,
+        "trigger_tokens_en": trigger_tokens_en,
         "counter_preset": counter_preset,
         "ensure_alternating_roles": ensure_alternating_roles,
         "server_num_ctx": server_num_ctx,
         "kv_cache_isolated": kv_isolated,
         "two_pass": two_pass,
         "reasoning_effort": (provenance_settings or {}).get("reasoning_effort"),
+        "ollama_embedder": (provenance_settings or {}).get("ollama_embedder"),
         "summarizer_model": summarizer.name if summarizer is not None else None,
         "downstream_model": downstream.name if downstream is not None else None,
     }
 
     rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    prepared_cache: dict[tuple[str, str], dict[str, Any]] = {}
     checkpoint_file = (output / "checkpoint.jsonl") if output is not None else None
+    pass1_file = (output / "pass1_checkpoint.jsonl") if output is not None else None
     meta_file = (output / "checkpoint_meta.json") if output is not None else None
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
-        if checkpoint_file is not None and checkpoint_file.exists():
+        if (checkpoint_file is not None and checkpoint_file.exists()) or (
+            pass1_file is not None and pass1_file.exists()
+        ):
             if not resume:
                 raise ValueError(
                     "output already contains checkpoint.jsonl; pass --resume or pick a fresh dir"
@@ -2966,21 +3220,38 @@ def run_stage_c(
                     raise ValueError(
                         "checkpoint_meta.json mismatch on --resume; refusing to mix runs"
                     )
-            raw_bytes = checkpoint_file.read_bytes()
-            if raw_bytes and not raw_bytes.endswith(b"\n"):
-                with checkpoint_file.open("ab") as fix_stream:
-                    fix_stream.write(b"\n")
-            for line in checkpoint_file.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    loaded = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(loaded, dict) and "id" in loaded and "mode" in loaded:
-                    if retry_errors and loaded.get("error") is not None:
+            if checkpoint_file is not None and checkpoint_file.exists():
+                raw_bytes = checkpoint_file.read_bytes()
+                if raw_bytes and not raw_bytes.endswith(b"\n"):
+                    with checkpoint_file.open("ab") as fix_stream:
+                        fix_stream.write(b"\n")
+                for line in checkpoint_file.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
                         continue
-                    rows_by_key[(loaded["id"], loaded["mode"])] = loaded
+                    try:
+                        loaded = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(loaded, dict) and "id" in loaded and "mode" in loaded:
+                        if retry_errors and loaded.get("error") is not None:
+                            continue
+                        rows_by_key[(loaded["id"], loaded["mode"])] = loaded
+            if pass1_file is not None and pass1_file.exists():
+                p1_bytes = pass1_file.read_bytes()
+                if p1_bytes and not p1_bytes.endswith(b"\n"):
+                    with pass1_file.open("ab") as fix_p1:
+                        fix_p1.write(b"\n")
+                for line in pass1_file.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        loaded_p1 = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(loaded_p1, dict) and "id" in loaded_p1 and "mode" in loaded_p1:
+                        if retry_errors and loaded_p1.get("error") is not None:
+                            continue
+                        prepared_cache[(loaded_p1["id"], loaded_p1["mode"])] = loaded_p1
             wanted_ids_chk = {s["id"] for s in selected}
             wanted_modes_chk = set(modes)
             dropped_keys = [
@@ -3008,41 +3279,65 @@ def run_stage_c(
     resuming_file = resume and checkpoint_file is not None and checkpoint_file.exists()
     open_mode = "a" if resuming_file else "x"
     stream = checkpoint_file.open(open_mode, encoding="utf-8") if checkpoint_file else None
+    p1_stream = (
+        pass1_file.open("a" if (resume and pass1_file.exists()) else "x", encoding="utf-8")
+        if (two_pass and pass1_file is not None)
+        else None
+    )
     try:
         if two_pass:
             # Pass 1a: run dense_select first (only embedder in VRAM), then unload embedder.
             # Pass 1b: run remaining compaction/baseline contexts (only summarizer in VRAM).
+            # Every prepared session is persisted immediately to pass1_checkpoint.jsonl.
             p2_flush = pass2_cache_flush if pass2_cache_flush is not None else cache_flush
-            prepared_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-            embed_items = [(s, m) for s, m in pending if m in STAGE_C_EMBED_MODES]
-            other_items = [(s, m) for s, m in pending if m not in STAGE_C_EMBED_MODES]
+            prepared_by_key: dict[tuple[str, str], dict[str, Any]] = dict(prepared_cache)
+            embed_items = [
+                (s, m)
+                for s, m in pending
+                if m in STAGE_C_EMBED_MODES and (s["id"], m) not in prepared_by_key
+            ]
+            other_items = [
+                (s, m)
+                for s, m in pending
+                if m not in STAGE_C_EMBED_MODES and (s["id"], m) not in prepared_by_key
+            ]
             for session, mode in embed_items:
-                prepared_by_key[(session["id"], mode)] = prepare_stage_c_session(
+                prep = prepare_stage_c_session(
                     session,
                     mode,
                     summarizer=summarizer,
                     counter=active_counter,
                     embedder=embedder,
-                    trigger_tokens=trigger_tokens,
+                    trigger_tokens=_trigger_for(session),
                     ensure_alternating_roles=ensure_alternating_roles,
                     server_num_ctx=server_num_ctx,
                 )
+                prepared_by_key[(session["id"], mode)] = prep
+                if p1_stream is not None:
+                    p1_stream.write(json.dumps(prep, ensure_ascii=False) + "\n")
+                    p1_stream.flush()
+                    os.fsync(p1_stream.fileno())
             if embed_items and unload_embedder is not None:
                 unload_embedder()
             for session, mode in other_items:
                 if cache_flush is not None and mode in STAGE_C_LLM_MODES:
                     cache_flush()
-                prepared_by_key[(session["id"], mode)] = prepare_stage_c_session(
+                prep = prepare_stage_c_session(
                     session,
                     mode,
                     summarizer=summarizer,
                     counter=active_counter,
                     embedder=embedder,
-                    trigger_tokens=trigger_tokens,
+                    trigger_tokens=_trigger_for(session),
                     ensure_alternating_roles=ensure_alternating_roles,
                     server_num_ctx=server_num_ctx,
                 )
-            if unload_summarizer is not None:
+                prepared_by_key[(session["id"], mode)] = prep
+                if p1_stream is not None:
+                    p1_stream.write(json.dumps(prep, ensure_ascii=False) + "\n")
+                    p1_stream.flush()
+                    os.fsync(p1_stream.fileno())
+            if other_items and unload_summarizer is not None:
                 unload_summarizer()
             # Pass 2: batch downstream answers in exact rotated order with isolated KV flushes.
             for session, mode in pending:
@@ -3055,6 +3350,7 @@ def run_stage_c(
                     downstream=downstream,
                     counter=active_counter,
                     server_num_ctx=server_num_ctx,
+                    tool_drop_min_ratio=tool_drop_min_ratio,
                 )
                 rows_by_key[(session["id"], mode)] = row
                 if stream is not None:
@@ -3075,9 +3371,10 @@ def run_stage_c(
                     downstream=downstream,
                     counter=active_counter,
                     embedder=embedder,
-                    trigger_tokens=trigger_tokens,
+                    trigger_tokens=_trigger_for(session),
                     ensure_alternating_roles=ensure_alternating_roles,
                     server_num_ctx=server_num_ctx,
+                    tool_drop_min_ratio=tool_drop_min_ratio,
                 )
                 rows_by_key[(session["id"], mode)] = row
                 if stream is not None:
@@ -3085,6 +3382,8 @@ def run_stage_c(
                     stream.flush()
                     os.fsync(stream.fileno())
     finally:
+        if p1_stream is not None:
+            p1_stream.close()
         if stream is not None:
             stream.close()
 
@@ -3102,11 +3401,15 @@ def run_stage_c(
             sessions=selected,
             modes=modes,
             settings={
+                "sessions_file": sessions_file.name if sessions_file is not None else None,
+                "sessions_file_sha256": sessions_file_sha256,
                 "noise_blocks_per_round": noise_blocks_per_round,
                 "noise_style": noise_style,
                 "randomize_fact_position": randomize_fact_position,
                 "position_seed": position_seed if randomize_fact_position else None,
                 "trigger_tokens": trigger_tokens,
+                "trigger_tokens_ru": trigger_tokens_ru,
+                "trigger_tokens_en": trigger_tokens_en,
                 "counter_preset": counter_preset,
                 "ensure_alternating_roles": ensure_alternating_roles,
                 "server_num_ctx": server_num_ctx,
@@ -3141,9 +3444,14 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         default="zero-baselines",
-        choices=("zero-baselines", "smoke-all", "live-ollama"),
+        choices=("zero-baselines", "smoke-all", "live-ollama", "live-cloud"),
     )
-    parser.add_argument("--limit", type=int, help="Balanced RU/EN session limit (max 24)")
+    parser.add_argument("--limit", type=int, help="Balanced RU/EN session limit")
+    parser.add_argument(
+        "--sessions-file",
+        type=Path,
+        help="Optional external Stage C eval JSONL file (overrides built-in 24-session suite)",
+    )
     parser.add_argument("--noise-blocks", type=int, default=14, help="Noise blocks per round")
     parser.add_argument(
         "--noise-style",
@@ -3158,6 +3466,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--position-seed", type=int, default=2027)
     parser.add_argument("--trigger-tokens", type=int, default=1200, help="Rolling trigger tokens")
+    parser.add_argument(
+        "--trigger-tokens-ru",
+        type=int,
+        help="Optional Russian-only trigger_tokens override (fertility-normalized control)",
+    )
+    parser.add_argument(
+        "--trigger-tokens-en",
+        type=int,
+        help="Optional English-only trigger_tokens override (fertility-normalized control)",
+    )
     parser.add_argument(
         "--modes",
         default="all",
@@ -3183,6 +3501,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Ollama embedding model (e.g. qwen3-embedding:4b) for dense_select",
     )
     parser.add_argument("--base-url", default="http://localhost:11434/v1")
+    parser.add_argument(
+        "--cloud-provider",
+        choices=("openai", "deepseek", "gigachat", "openai_compat"),
+        help="Cloud API provider for live-cloud",
+    )
+    parser.add_argument("--cloud-model", help="Cloud model name for both roles")
+    parser.add_argument("--cloud-summarizer", help="Optional separate cloud summarizer model")
+    parser.add_argument("--cloud-downstream", help="Optional separate cloud downstream model")
+    parser.add_argument("--cloud-base-url", help="Optional override base URL for live-cloud")
+    parser.add_argument("--cloud-api-key-env", help="Optional env var name holding API/OAuth key")
+    parser.add_argument("--cloud-ca-bundle", type=Path, help="Optional CA bundle (e.g. GigaChat)")
     parser.add_argument("--num-ctx", type=int, default=16384, help="Expected server num_ctx guard")
     parser.add_argument("--timeout", type=float, default=300.0, help="HTTP timeout in seconds")
     parser.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high"))
@@ -3212,6 +3541,7 @@ def main(argv: list[str] | None = None) -> int:
         "use_tiktoken": args.use_tiktoken,
         "hf_tokenizer": args.hf_tokenizer,
         "ollama_embedder": args.ollama_embedder,
+        "cloud_provider": args.cloud_provider,
         "timeout": args.timeout,
     }
 
@@ -3219,11 +3549,14 @@ def main(argv: list[str] | None = None) -> int:
         res = run_stage_c(
             modes=STAGE_C_ZERO_MODES,
             limit=args.limit,
+            sessions_file=args.sessions_file,
             noise_blocks_per_round=args.noise_blocks,
             noise_style=args.noise_style,
             randomize_fact_position=args.randomize_fact_position,
             position_seed=args.position_seed,
             trigger_tokens=args.trigger_tokens,
+            trigger_tokens_ru=args.trigger_tokens_ru,
+            trigger_tokens_en=args.trigger_tokens_en,
             counter=counter,
             counter_preset=counter_label,
             output=args.output,
@@ -3253,11 +3586,14 @@ def main(argv: list[str] | None = None) -> int:
         res = run_stage_c(
             modes=selected_modes,
             limit=args.limit or 4,
+            sessions_file=args.sessions_file,
             noise_blocks_per_round=args.noise_blocks,
             noise_style=args.noise_style,
             randomize_fact_position=args.randomize_fact_position,
             position_seed=args.position_seed,
             trigger_tokens=args.trigger_tokens,
+            trigger_tokens_ru=args.trigger_tokens_ru,
+            trigger_tokens_en=args.trigger_tokens_en,
             summarizer=fake_sum,
             downstream=fake_down,
             embedder=_offline_char_embedder,
@@ -3272,6 +3608,66 @@ def main(argv: list[str] | None = None) -> int:
             provenance_settings=prov_extra,
         )
         print(format_stage_c_markdown(res["summary"], live=False), end="")
+        return 0
+
+    if args.command == "live-cloud":
+        from .cloud_adapter import build_cloud_model
+
+        if not args.limit or args.limit <= 0:
+            parser.error("live-cloud requires an explicit positive --limit")
+        if not args.cloud_provider:
+            parser.error("live-cloud requires --cloud-provider")
+        sum_name = args.cloud_summarizer or args.cloud_model
+        down_name = args.cloud_downstream or args.cloud_model
+        if not sum_name or not down_name:
+            parser.error(
+                "live-cloud requires --cloud-model or both --cloud-summarizer/--cloud-downstream"
+            )
+        summarizer = build_cloud_model(
+            args.cloud_provider,
+            sum_name,
+            counter=counter,
+            stages=("summary",),
+            base_url=args.cloud_base_url,
+            api_key_env=args.cloud_api_key_env,
+            ca_bundle=args.cloud_ca_bundle,
+            timeout=args.timeout,
+        )
+        downstream = build_cloud_model(
+            args.cloud_provider,
+            down_name,
+            counter=counter,
+            stages=("downstream",),
+            base_url=args.cloud_base_url,
+            api_key_env=args.cloud_api_key_env,
+            ca_bundle=args.cloud_ca_bundle,
+            timeout=args.timeout,
+        )
+        res = run_stage_c(
+            modes=selected_modes,
+            limit=args.limit,
+            sessions_file=args.sessions_file,
+            noise_blocks_per_round=args.noise_blocks,
+            noise_style=args.noise_style,
+            randomize_fact_position=args.randomize_fact_position,
+            position_seed=args.position_seed,
+            trigger_tokens=args.trigger_tokens,
+            trigger_tokens_ru=args.trigger_tokens_ru,
+            trigger_tokens_en=args.trigger_tokens_en,
+            summarizer=summarizer,
+            downstream=downstream,
+            counter=counter,
+            counter_preset=counter_label,
+            ensure_alternating_roles=args.ensure_alternating_roles,
+            server_num_ctx=args.num_ctx if args.num_ctx > 0 else None,
+            two_pass=args.two_pass,
+            output=args.output,
+            resume=args.resume,
+            retry_errors=args.retry_errors,
+            live=True,
+            provenance_settings=prov_extra,
+        )
+        print(format_stage_c_markdown(res["summary"], live=True), end="")
         return 0
 
     if not args.limit or args.limit <= 0:
@@ -3327,11 +3723,14 @@ def main(argv: list[str] | None = None) -> int:
     res = run_stage_c(
         modes=selected_modes,
         limit=args.limit,
+        sessions_file=args.sessions_file,
         noise_blocks_per_round=args.noise_blocks,
         noise_style=args.noise_style,
         randomize_fact_position=args.randomize_fact_position,
         position_seed=args.position_seed,
         trigger_tokens=args.trigger_tokens,
+        trigger_tokens_ru=args.trigger_tokens_ru,
+        trigger_tokens_en=args.trigger_tokens_en,
         summarizer=summarizer,
         downstream=downstream,
         embedder=embedder,

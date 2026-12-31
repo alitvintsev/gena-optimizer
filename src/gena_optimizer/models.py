@@ -117,9 +117,16 @@ class OpenAICompatibleModel:
         data = self._transport(self._url, headers, body, self._timeout)
         try:
             choice = data["choices"][0]
+            raw_msg = choice.get("message") if isinstance(choice, dict) else None
+            content = raw_msg.get("content") if isinstance(raw_msg, dict) else None
             if choice.get("finish_reason") == "length":
-                raise TruncatedResponseError("Chat Completions response was truncated")
-            content = choice["message"]["content"]
+                partial = content if isinstance(content, str) and content.strip() else None
+                raise TruncatedResponseError(
+                    "Chat Completions response was truncated",
+                    partial_text=partial,
+                )
+            if not isinstance(raw_msg, dict) or "content" not in raw_msg:
+                raise KeyError("content")
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ModelError("unexpected Chat Completions response shape") from exc
         if not isinstance(content, str):
@@ -174,7 +181,22 @@ class AnthropicModel:
         data = self._transport(self._url, self._headers, body, self._timeout)
         try:
             if data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
-                raise TruncatedResponseError("Messages API response was truncated")
+                blocks = data.get("content")
+                partial_str = (
+                    "".join(
+                        b["text"]
+                        for b in blocks
+                        if isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and isinstance(b.get("text"), str)
+                    )
+                    if isinstance(blocks, list)
+                    else ""
+                )
+                raise TruncatedResponseError(
+                    "Messages API response was truncated",
+                    partial_text=partial_str.strip() or None,
+                )
             text = "".join(
                 block["text"] for block in data["content"] if block.get("type") == "text"
             )

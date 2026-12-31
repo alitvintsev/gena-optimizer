@@ -55,9 +55,11 @@ def test_pre_cache_local_pruning_breaks_even_immediately():
             pre_cache_pruning=True,
         )
     )
-    assert res.upfront_cost_usd == 0.0
+    # Signed upfront preserves Turn-0 cache-write savings without clipping to 0.0.
+    assert res.upfront_cost_usd < 0.0
     assert res.break_even_turns_k == 0.0
-    assert res.net_savings_at_turns(1) > 0
+    assert res.net_savings_at_turns(0) > 0.0
+    assert res.net_savings_at_turns(1) > res.net_savings_at_turns(0)
 
 
 def test_post_cache_local_pruning_still_pays_anthropic_cache_write_penalty():
@@ -239,3 +241,75 @@ def test_asymmetric_summarizer_fertility_and_pre_cache_write_savings():
     assert pre_cache.cache_invalidation_penalty_usd < 0.0
     assert pre_cache.upfront_cost_usd < post_cache.upfront_cost_usd
     assert pre_cache.break_even_turns_k < post_cache.break_even_turns_k
+
+
+def test_phase15_rejection_rate_2026_tariffs_and_subproportional_output_fertility():
+    # 1. Rejection rate multiplies expected compaction cost by 1 / (1 - rejection_rate).
+    clean = compute_break_even(
+        CompactionScenario(
+            older_tokens_en=10_000,
+            recent_tokens_en=2_000,
+            compression_ratio=0.50,
+            summarizer=PRESETS["deepseek_flash_offpeak"],
+            downstream=PRESETS["deepseek_flash_offpeak"],
+            fertility_multiplier=1.51,
+            cache_mode="warm",
+            rejection_rate=0.0,
+        )
+    )
+    rej50 = compute_break_even(
+        CompactionScenario(
+            older_tokens_en=10_000,
+            recent_tokens_en=2_000,
+            compression_ratio=0.50,
+            summarizer=PRESETS["deepseek_flash_offpeak"],
+            downstream=PRESETS["deepseek_flash_offpeak"],
+            fertility_multiplier=1.51,
+            cache_mode="warm",
+            rejection_rate=0.50,
+        )
+    )
+    assert rej50.compaction_cost_usd == pytest.approx(clean.compaction_cost_usd * 2.0)
+    assert rej50.break_even_turns_k > clean.break_even_turns_k * 1.5
+    with pytest.raises(ValueError, match="rejection_rate"):
+        CompactionScenario(
+            older_tokens_en=10_000,
+            recent_tokens_en=2_000,
+            compression_ratio=0.50,
+            summarizer=PRESETS["deepseek_flash_offpeak"],
+            downstream=PRESETS["deepseek_flash_offpeak"],
+            rejection_rate=1.0,
+        )
+
+    # 2. Sub-proportional output_fertility_exponent (arXiv:2612.13913) lowers output cost.
+    lin_out = simulate_session(
+        turns=12,
+        tokens_per_turn_en=800,
+        trigger_tokens=10_000,
+        keep_recent_turns=4,
+        compression_ratio=0.40,
+        summarizer=PRESETS["deepseek_v4_pro_offpeak"],
+        downstream=PRESETS["deepseek_v4_pro_offpeak"],
+        fertility_multiplier=1.51,
+        output_fertility_exponent=1.0,
+    )
+    sub_out = simulate_session(
+        turns=12,
+        tokens_per_turn_en=800,
+        trigger_tokens=10_000,
+        keep_recent_turns=4,
+        compression_ratio=0.40,
+        summarizer=PRESETS["deepseek_v4_pro_offpeak"],
+        downstream=PRESETS["deepseek_v4_pro_offpeak"],
+        fertility_multiplier=1.51,
+        output_fertility_exponent=0.5,
+    )
+    assert sub_out.full_history_cost_usd < lin_out.full_history_cost_usd
+
+    # 3. Reference report includes rejection_rate_sensitivity_r50 and fixed-threshold RU vs EN.
+    report = build_reference_report()
+    assert "rejection_rate_sensitivity_r50" in report
+    assert "trajectory_fixed_threshold_en_vs_ru" in report
+    en_tr = report["trajectory_fixed_threshold_en_vs_ru"]["en"]
+    ru_tr = report["trajectory_fixed_threshold_en_vs_ru"]["ru"]
+    assert ru_tr["compaction_triggers"] >= en_tr["compaction_triggers"]
