@@ -45,6 +45,7 @@ from gena_optimizer import (
     OpenAICompatibleModel,
     calibrated_script_counter,
     count_message_tokens,
+    is_cyrillic_transcript,
     script_aware_token_count,
     tiktoken_counter,
 )
@@ -948,18 +949,25 @@ def apply_observation_masking(
     *,
     keep_recent: int = 3,
     roles: frozenset[str] = frozenset({"assistant", "tool"}),
+    localized: bool = False,
 ) -> list[Message]:
     """Query-agnostic $0 baseline (arXiv:2508.21433): mask older assistant/tool outputs."""
     system = [m for m in messages if m.role == "system"]
     dialogue = [m for m in messages if m.role != "system"]
     split = max(0, len(dialogue) - keep_recent)
     older, recent = dialogue[:split], dialogue[split:]
-    masked = [
-        Message(m.role, f"[Earlier {m.role} output omitted ({len(m.content)} chars)]")
-        if (m.role in roles and not m.content.startswith("[Earlier "))
-        else m
-        for m in older
-    ]
+    use_ru = localized and is_cyrillic_transcript(dialogue)
+    masked: list[Message] = []
+    for m in older:
+        if m.role in roles and not m.content.startswith(("[Earlier ", "[Предыдущий ")):
+            if use_ru:
+                role_lbl = "инструмента" if m.role == "tool" else m.role
+                placeholder = f"[Предыдущий вывод {role_lbl} скрыт ({len(m.content)} симв.)]"
+            else:
+                placeholder = f"[Earlier {m.role} output omitted ({len(m.content)} chars)]"
+            masked.append(Message(m.role, placeholder))
+        else:
+            masked.append(m)
     return [*system, *masked, *recent]
 
 

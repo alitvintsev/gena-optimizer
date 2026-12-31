@@ -981,3 +981,102 @@ def test_fast_gate_unassigned_goodhart_guard_stage_d_modes_and_resume_safety(tmp
             resume=True,
             provenance_settings={"reasoning_effort": "none"},
         )
+
+
+def test_jetbrains_hybrid_mask_compact_and_state_delta_modes():
+    sessions, labels = build_stage_c_suite(noise_blocks_per_round=14)
+    ru_sess = next(s for s in sessions if s["id"] == "stagec-ru-tool-num-r1")
+    en_sess = next(s for s in sessions if s["id"] == "stagec-en-tool-num-r1")
+    counter = calibrated_script_counter("yandex")
+
+    seen_calls: list[tuple[str, str]] = []
+
+    def _capture(messages, max_tokens):
+        seen_calls.append((messages[0].content, messages[1].content))
+        return "Short masked summary."
+
+    res = run_stage_c(
+        modes=("mask_compact_rel", "mask_state_delta_rel"),
+        limit=2,
+        noise_blocks_per_round=14,
+        summarizer=MeteredModel(
+            CallableModel(_capture), name="hyb-sum", counter=counter, stages=("summary",)
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"),
+            name="hyb-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+        counter_preset="yandex",
+    )
+    sys_prompts = [sys_p for sys_p, _ in seen_calls]
+    transcripts = [tr for _, tr in seen_calls]
+    # Both RU and EN localized tool placeholders used (no oracle, no English leakage in RU).
+    assert any("[Предыдущий вывод инструмента скрыт" in tr for tr in transcripts)
+    assert any("[Earlier tool output omitted" in tr for tr in transcripts)
+    assert COMPACT_RU_STATE_DELTA_INSTRUCTIONS in sys_prompts
+    assert COMPACT_EN_STATE_DELTA_INSTRUCTIONS in sys_prompts
+    # Tool-only facts are masked out before compaction (honest Complexity Trap trade-off).
+    by_ml = res["summary"]["by_mode_language"]
+    assert by_ml["mask_compact_rel/ru"]["tool_only_ctx_recall"] == pytest.approx(0.0)
+    assert by_ml["mask_compact_rel/en"]["tool_only_ctx_recall"] == pytest.approx(0.0)
+
+    # Summarizer input tokens drop substantially vs unmasked compaction.
+    unmasked_row = run_stage_c_session(
+        ru_sess,
+        labels[ru_sess["id"]],
+        "language_matched_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: "Short."), name="u-sum", counter=counter, stages=("summary",)
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"), name="u-down", counter=counter, stages=("downstream",)
+        ),
+        counter=counter,
+    )
+    masked_row = run_stage_c_session(
+        ru_sess,
+        labels[ru_sess["id"]],
+        "mask_compact_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: "Short."), name="m-sum", counter=counter, stages=("summary",)
+        ),
+        downstream=MeteredModel(
+            CallableModel(lambda m, n: "{}"), name="m-down", counter=counter, stages=("downstream",)
+        ),
+        counter=counter,
+    )
+    unmasked_in = sum(t["older_tokens"] or 0 for t in unmasked_row["round_traces"])
+    masked_in = sum(t["older_tokens"] or 0 for t in masked_row["round_traces"])
+    assert masked_in < unmasked_in * 0.70
+
+    # EffComp fairly credits 1/1 accepted hybrid (LocSav >= 50%) and rejects 0/1 fallback.
+    en_hybrid = run_stage_c_session(
+        en_sess,
+        labels[en_sess["id"]],
+        "mask_compact_rel",
+        summarizer=MeteredModel(
+            CallableModel(lambda m, n: "19.25 V 8.75 Ohm 60.2 Hz"),
+            name="m-sum",
+            counter=counter,
+            stages=("summary",),
+        ),
+        downstream=MeteredModel(
+            CallableModel(
+                lambda m, n: (
+                    '{"voltage": "19.25 V", "resistance": "8.75 Ohm", "frequency": "60.2 Hz"}'
+                )
+            ),
+            name="m-down",
+            counter=counter,
+            stages=("downstream",),
+        ),
+        counter=counter,
+    )
+    assert en_hybrid["compactions_triggered"] >= 1
+    assert en_hybrid["compactions_rejected"] == 0
+    assert summarize_stage_c([en_hybrid])["by_mode_language"]["mask_compact_rel/en"][
+        "eff_comp_sem_acc"
+    ] == pytest.approx(1.0)

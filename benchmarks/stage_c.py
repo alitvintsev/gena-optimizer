@@ -116,6 +116,8 @@ STAGE_C_LLM_MODES = (
     "rolling_merge_rel",
     "state_delta_prose_rel",
     "anchored_state_delta_rel",
+    "mask_compact_rel",
+    "mask_state_delta_rel",
 )
 STAGE_C_ALL_MODES = (*STAGE_C_ZERO_MODES, *STAGE_C_EMBED_MODES, *STAGE_C_LLM_MODES)
 STAGE_C_NOISE_STYLES = ("telemetry", "prose")
@@ -2003,7 +2005,22 @@ def prepare_stage_c_session(
             else:
                 if summarizer is None:
                     raise ValueError(f"mode {mode!r} requires a summarizer model")
-                if tokens_before_round > trigger_tokens:
+                is_hybrid_mask = mode in {"mask_compact_rel", "mask_state_delta_rel"}
+                active_tokens = tokens_before_round
+                masked_sufficient = False
+                if is_hybrid_mask and tokens_before_round > trigger_tokens:
+                    rolling = apply_observation_masking(
+                        rolling,
+                        keep_recent=keep_recent,
+                        roles=frozenset({"tool"}),
+                        localized=True,
+                    )
+                    active_tokens = count_message_tokens(rolling, counter)
+                    if active_tokens <= trigger_tokens:
+                        r_comp_status = "accepted"
+                        r_comp_reason = "observation_masking_sufficient"
+                        masked_sufficient = True
+                if active_tokens > trigger_tokens:
                     compactions_triggered += 1
                     r_older_tok = _older_split_tokens(
                         rolling,
@@ -2017,6 +2034,8 @@ def prepare_stage_c_session(
                         "rolling_merge_rel",
                         "state_delta_prose_rel",
                         "anchored_state_delta_rel",
+                        "mask_compact_rel",
+                        "mask_state_delta_rel",
                     }
                     ru_instr = COMPACT_RU_INSTRUCTIONS
                     en_instr = COMPACT_EN_STRUCTURED_INSTRUCTIONS
@@ -2036,7 +2055,7 @@ def prepare_stage_c_session(
                         instructions = DEFAULT_INSTRUCTIONS
                         ru_instr = COMPACT_RU_STATE_DELTA_PROSE_INSTRUCTIONS
                         en_instr = COMPACT_EN_STATE_DELTA_PROSE_INSTRUCTIONS
-                    elif mode == "anchored_state_delta_rel":
+                    elif mode in {"anchored_state_delta_rel", "mask_state_delta_rel"}:
                         instructions = DEFAULT_INSTRUCTIONS
                         ru_instr = COMPACT_RU_STATE_DELTA_INSTRUCTIONS
                         en_instr = COMPACT_EN_STATE_DELTA_INSTRUCTIONS
@@ -2085,7 +2104,7 @@ def prepare_stage_c_session(
                         compactions_rejected += 1
                     elif comp_res.status == "error":
                         error = comp_res.error_type or "CompactionError"
-                else:
+                elif not masked_sufficient:
                     r_comp_status, r_comp_reason = "not_triggered", "below_threshold"
 
             if summarizer is not None:
@@ -2534,18 +2553,19 @@ def summarize_stage_c(rows: list[dict[str, Any]]) -> dict[str, Any]:
         ]
 
         # Budget-conditioned effective compaction accuracy (prevents fallback masking):
-        # credits a compacted LLM session only when >=2 compactions accepted & LocSav >= 50%.
+        # credits a compacted LLM session only when LocSav >= 50% and either >=2 compactions
+        # accepted or all triggered compactions accepted (for hybrid mask-then-compact).
         def _is_eff_compacted(row: dict[str, Any]) -> bool:
             if row["error"] is not None:
                 return False
             if row["mode"] not in STAGE_C_LLM_MODES:
                 return True
             loc_sav = row.get("local_saved_ratio")
-            return (
-                int(row.get("compactions_accepted", 0)) >= 2
-                and loc_sav is not None
-                and float(loc_sav) >= 0.50
-            )
+            acc = int(row.get("compactions_accepted", 0))
+            trig = int(row.get("compactions_triggered", 0))
+            rej = int(row.get("compactions_rejected", 0))
+            effective_compaction = acc >= 2 or (trig >= 1 and rej == 0)
+            return effective_compaction and loc_sav is not None and float(loc_sav) >= 0.50
 
         eff_comp_sem_acc = (
             sum(bool(r["semantic_correct"]) and _is_eff_compacted(r) for r in ans) / len(ans)
