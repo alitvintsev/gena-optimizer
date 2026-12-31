@@ -1930,21 +1930,29 @@ def _select_stage_c_stratified(sessions: list[dict[str, Any]], limit: int) -> li
         if len(lang_sess) == 12 and all(str(s["id"]).startswith("stagec-") for s in lang_sess):
             ranked = [lang_sess[i] for i in builtin_order]
         else:
-            # General round-robin stratification across (fact_source, gold_intro_round).
-            buckets: dict[tuple[str, int], list[dict[str, Any]]] = {}
+            # Two-level round-robin: interleave rounds inside each fact_source, then round-robin
+            # across fact_source so even small --limit (e.g. 8/12/30) hits EVERY stratum cleanly.
+            by_source: dict[str, list[dict[str, Any]]] = {}
             for s in lang_sess:
-                key = (str(s.get("fact_source", "")), int(s.get("gold_intro_round", 1)))
-                buckets.setdefault(key, []).append(s)
-            bucket_keys = sorted(buckets)
+                by_source.setdefault(str(s.get("fact_source", "")), []).append(s)
+            source_queues: dict[str, list[dict[str, Any]]] = {}
+            for src, items in sorted(by_source.items()):
+                by_round: dict[int, list[dict[str, Any]]] = {}
+                for it in items:
+                    by_round.setdefault(int(it.get("gold_intro_round", 1)), []).append(it)
+                q: list[dict[str, Any]] = []
+                r_keys = sorted(by_round)
+                while len(q) < len(items):
+                    for rk in r_keys:
+                        if by_round[rk]:
+                            q.append(by_round[rk].pop(0))
+                source_queues[src] = q
+            src_keys = sorted(source_queues)
             ranked = []
             while len(ranked) < len(lang_sess):
-                progressed = False
-                for key in bucket_keys:
-                    if buckets[key]:
-                        ranked.append(buckets[key].pop(0))
-                        progressed = True
-                if not progressed:
-                    break
+                for sk in src_keys:
+                    if source_queues[sk]:
+                        ranked.append(source_queues[sk].pop(0))
         selected.extend(ranked[:quota])
     return selected
 
