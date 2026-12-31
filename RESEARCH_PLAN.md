@@ -4,7 +4,7 @@
 > Updated at every Decision Gate. Every phase enforces strict Git commit provenance,
 > zero dev→test leakage, deterministic Python statistics, and full-cost accounting.
 
-**Status as of 2026-12-31:** Stage A, Stage B (`c452c8e`), **Phase 0 (`8701fb0`)**, **Phase 1 P1.1 3-Family Local De-Confound (`aca3ef2`, 216 clean live rows)**, **P1.2 `n=20` Scorer Calibration Pilot + Stage D Blind Fast Gate (`b6151a7`)**, and **Stage D Dev Go/No-Go 3-Family Run (`180/180` clean live rows, `0` errors across `GigaChat3.1-10B`, `YandexGPT-5-Lite-8B`, `Qwen3.5-9B`)** **DONE**. **Decision Gate 1** ready for final freeze decision (Option A: freeze current suite & enter Phase 2 `Stage C-eval N=60` + `RUMBA`/`WildChat-1M`; or Option B: 1 final `$0` local check of `Observation Masking + Language-Matched Compaction` hybrid before freeze).
+**Status as of 2026-12-31:** Stage A, Stage B (`c452c8e`, 1,080 rows), **Phase 0 (`8701fb0`)**, **Phase 1 P1.1 (`aca3ef2`, 216 rows)**, **P1.2 + Blind Fast Gate (`b6151a7`)**, **Stage D Dev (`180/180` rows, `0` errors)**, and **Variant B JetBrains Hybrid Dev (`36b4f57`, `108/108` rows, `0` errors)** **ALL DONE (`1,584` live Dev rows at `$0` API)**. **Decision Gate 1 HARD-LOCKED at `36b4f57`** — entering **Phase 2 (`Stage C-eval N=60` out-of-template held-out suite + `RUMBA` + `WildChat-1M` + `K*` probe)**.
 
 ---
 
@@ -74,7 +74,12 @@
        - `GigaChat3.1-10B` (RU MoE): strictly monotonic RU gain (`EffCtx 20.0% → 53.3% → 60.0% → 70.0%`, `EffSem 20.0% → 60.0%`, `EffUnasCtx 0% → 100%`, `Forb=0`, `RealSav=64.1%`, low placeholder violations `2/14`).
        - `YandexGPT-5-Lite-8B` (RU dense): eliminated stale-slot leakage (`Forb=0` RU & EN), yet adding 4 headings triggered **100% empty-section placeholder self-poisoning (`14/14` RU, `15/15` EN vs `0/86` in all non-anchored modes)** and **rolling state ossification (`sim >= 0.90`: `5/8 = 62.5%` RU, `8/9 = 88.9%` EN)**, pulling `EffCtx` to `40.0%` vs `46.7%` baseline.
        - `Qwen3.5-9B` (global high-fertility dense): adding 4 headings triggered a **77.8% truncation rejection cascade (`14/18` rejected on both RU & EN)**, collapsing `EffCtx`/`EffSem` to `20%/20%` RU and `0%/0%` EN (`NetInSav -91.5% / -96.7%`), while naive raw `Ctx=100%/Sem=80%` masked the failure!
-     - **Next step into Phase 2:** either (A) freeze immediately and launch Phase 2 (`Stage C-eval N=60`, `RUMBA`, `WildChat-1M`, `K*` probe, frontier check), or (B) test 1 minimal architectural hybrid (`Observation Masking + Language-Matched Compaction`) on Dev `n=12` (`$0`) before freezing.
+     - **Variant B JetBrains Hybrid Dev (`36b4f57`, `108/108` rows, `0` errors, localized zero-oracle `mask_compact_rel` & `mask_state_delta_rel`) completed across all 3 families:**
+       - Eliminated residual language drift completely (**`0/152 = 0.0%`** across all 3 families once raw English-key JSON tool outputs were masked with localized placeholders).
+       - Flipped macro `NetInSav` from `-40.7..-52.3%` to **positive `+14.8% .. +29.5%`** (up to `+41.9%` on `YandexGPT`, `+40.1%` on `Qwen3.5`) and halved `TrRej` (`33–41% → 11–20%`).
+       - Replicated **fertility-driven trigger asymmetry 3/3**: `54` RU triggers vs `37` EN triggers (`+45.9%` extra LLM compaction calls on Russian at fixed `trigger_tokens=1200`), costing `-8.3 .. -8.6 pp` macro `NetInSav` on RU.
+       - Proved two irreducible structural limits: `Tool-Only = 0.0%` under blind masking (Complexity Trap), and `YandexGPT-5-Lite` STILL produced `82.8%` placeholder self-poisoning (`24/29` vs `0/30`) & `63.6%` RU ossification even with zero raw JSON tool logs.
+     - **HARD LOCK (`36b4f57`):** Freeze all prompts and library protocols now; enter **Phase 2** (`Stage C-eval N=60`, `RUMBA`, `WildChat-1M`, `K*` Probe, and final held-out frontier strengthening).
 
 ### Phase 2: Held-Out OOD Evaluation, Real Multi-Turn Benchmarks & `K*` Probe (2027-01-26 – 2027-02-22)
 
