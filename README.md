@@ -305,36 +305,41 @@ prefix-caching economics.
   `4.78–4.80` on `GigaChat`/`T-pro-it-2.0` and `5.20` on `YandexGPT-5-Lite-8B`).
   Model-agnostic heuristics (`chars/4` or `o200k_base`) either over-trigger
   compaction on RU-adapted models or silently overflow/truncate on global models.
-- **Prefix-caching economics (`benchmarks/economics.py`):** under 50–90%
-  prefix-cache read discounts, naive same-model compaction on warm dialogues
-  invalidates the cached prefix and requires **K* ≈ 48–87 subsequent turns**
-  without re-compaction just to break even (and thrashing without
-  `min_savings_ratio` hysteresis yields strongly negative ROI). Positive ROI
+- **Prefix-caching economics (`benchmarks/economics.py`):** under 50–98%
+  prefix-cache read discounts (`4×` GPT-4.1, `10×` Claude/MiniMax, `30×`
+  DeepSeek-V4-Pro, `50×` DeepSeek-Flash), naive same-model compaction on warm
+  dialogues invalidates the cached prefix and requires **K* ≈ 28–371+ subsequent
+  turns** without re-compaction just to break even (and truncation rejection
+  rate `TrRej` inflates expected compaction cost by `1 / (1 - TrRej)`—pushing
+  `DeepSeek-Flash` from `371` to `673` turns at `TrRej=50%`). Positive ROI
   concentrates in asymmetric *cheap compressor → flagship downstream* pairs,
   cold-cache/inter-session TTL workloads, and pre-cache pruning.
 
 ### Core Research Questions
 
-1. **RQ1 (Fertility-driven truncation vs. language degradation):** Does the
-   RU–EN factual retention gap observed in fixed-cap LLM compaction disappear
-   once (a) relative provider-token budgets, (b) prompt language and explicit
-   length targets, and (c) language-symmetric typography normalization (such as
-   Russian guillemets `«...»`) are controlled?
-2. **RQ2 (RU-adapted vs. global tokenizers & models):** How does the 2.25× spread
-   in Russian tokenization density between global models (`Qwen`, `DeepSeek`,
-   `MiniMax`) and Russian-adapted models (`YandexGPT-5-Lite`, `GigaChat3`,
-   `T-pro`) alter truncation rates, factual retention, and compaction break-even
-   point `K*`?
-3. **RQ3 (Cache- and fertility-aware routing frontier):** Across warm-cache vs.
-   cold-cache billing and multi-turn reuse, where is the exact quality–cost
-   Pareto frontier comparing *warm-prefix retention*, *zero-API baselines*
-   (`Sliding Window`, `Head+Tail`, `Observation Masking`), *multilingual
-   extractive pruners* (`XProvence`, `LLMLingua-2 XLM-R`), and *asymmetric
-   cheap-to-flagship compaction* with hysteresis?
-4. **RQ4 (Multi-turn Russian rolling drift & abstention):** Over 5–10 successive
-   compactions on realistic Russian multi-turn histories (4k–32k tokens), how do
-   fact updates, negations/exceptions, exact identifiers, and unanswerable
-   abstention degrade relative to full history and retrieval comparators?
+1. **RQ1 (Cross-lingual failure taxonomy & safety invariants):** How do
+   tokenizer fertility variance (`2.25×` RU vs `5.8%` EN), bidirectional
+   prompt-language gravity, and structured tool noise produce counter-induced
+   informative censoring, truncation cascades, language drift, and coreferent
+   state/rule loss during multi-turn compaction—and which failures are eliminated
+   by calibrated truncation-, censoring-, and drift-safe invariants
+   (`language_matched=True`, calibrated counters, `StrictGold EffComp`)?
+2. **RQ2 (`Model × Schema` divergence & RU-adapted vs. global families):** How
+   does the `2.25×` Russian tokenization spread between global models (`Qwen`,
+   `DeepSeek`, `GPT`) and Russian-adapted models (`YandexGPT-5-Lite`,
+   `GigaChat`) alter truncation cascades, schema compliance (placeholder
+   self-poisoning, rolling ossification), and factual retention across rolling
+   depths?
+3. **RQ3 (Cache- and rejection-aware economics `K*`):** Because equal
+   summarizer/downstream fertility (`f_sum = f_down`) cancels in single-event
+   `K*`, how do the true cross-lingual ROI drivers—asymmetric rejection overhead
+   `1 / (1 - TrRej)`, asymmetric fertility `f_sum ≠ f_down`, and fixed-threshold
+   trigger frequency—shape the quality–cost Pareto frontier across warm vs. cold
+   prefix caches?
+4. **RQ4 (Irreducible Pareto boundaries & real multi-turn generalization):**
+   Across out-of-template held-out sessions (`Stage C-eval`), `RUMBA`, and
+   `WildChat-1M`, what boundaries remain irreducible (such as blind observation
+   masking's `Tool-Only = 0%` Complexity Trap and small-model rolling drift)?
 
 ### Roadmap
 
@@ -342,51 +347,31 @@ For the full Council-vetted 2027 execution plan, Decision Gates, blocking checkl
 and target venue schedule (**CODI & CRAC 2027**, April 25, 2027), see
 [RESEARCH_PLAN.md](RESEARCH_PLAN.md).
 
-- **Stage A (Completed — Core safety, 2-layer scorer, K* simulator):**
-  explicit `TruncatedResponseError` fallback and `Compactor.run()` diagnostics,
-  `script_aware_token_count`, `target_summary_tokens`, `COMPACT_RU_INSTRUCTIONS`,
-  `min_savings_ratio` anti-thrashing guard, tool-pair and role-alternation
-  safety, hygiene fixes (CRLF JSON, URL-safe base64 stripping, non-inflating
-  line deduplication, JSON boolean CSV formatting), 2-layer evaluation passing
-  all 7 scorer contrasts (`benchmarks/dataset.py`), and deterministic `K*`
-  prefix-cache/fertility simulator (`benchmarks/economics.py`).
-- **Stage B (Completed — 14-tokenizer audit & Gate 0 v2 3-model de-confounded
-  evaluation, 1,080 live scenarios):**
-  reproducible Cyrillic fertility benchmark (`benchmarks/fertility.py`) and
-  full 3-family Gate 0 v2 evaluation (`benchmarks/gate0.py`, commit `c452c8e`)
-  across `YandexGPT-5-Lite-8B` (with fixed chat template), `GigaChat3.1-10B-A1.8B`,
-  and `Qwen3.5-9B`. Key verified findings:
-  1. *Live template-free Cyrillic token premium* matches HF tokenization:
-     `+5.1%` (`1.051×`) on `YandexGPT-5-Lite`, `+14.9%` (`1.149×`) on `GigaChat3.1`,
-     and `+38.0%` (`1.380×`) on `Qwen3.5-9B` (also `1.38×` on uncensored summaries).
-  2. *Model-dependent bidirectional prompt-language gravity*: English system
-     directives (*"in the original language"*) still drifted Russian dialogues
-     into English on `Qwen3.5-9B` (`14/14`, globally Holm-significant) and
-     `GigaChat3.1` (`9/15`), while Russian prompts drifted English dialogues into
-     Russian on `Qwen3.5-9B` (`8/14`) and `YandexGPT-5-Lite` (`6/15`).
-     **Language-Matched Compaction** (`Compactor(..., language_matched=True)`)
-     is the only tested policy achieving **0/30 (0%) cross-lingual drift across
-     all 3 model families** at 100% acceptance.
-  3. *Per-model counter calibration matters*: hardcoded global-BPE heuristics
-     (`2.5 chars/tok` Cyrillic) over-estimate Russian tokens on RU-adapted
-     `YandexGPT-5-Lite` (`5.2 chars/tok`) and falsely reject real token savings,
-     motivating `calibrated_script_counter(preset)` and uncensored
-     `CompactionResult.candidate_summary`.
-- **Stage C (In Progress — 4k–16k multi-turn rolling benchmark v2):**
-  24-session independent rolling benchmark (`benchmarks/stage_c.py`, `12 RU + 12 EN`
-  disjoint from Gate 0, 15 diverse operational noise templates, 3 guaranteed sequential
-  compactions across `yandex`/`gigachat`/`qwen`/`o200k`, balanced `tool_only` across
-  R1–R3 breaking `observation_masking`/`head_tail`, `cross_turn_update` breaking
-  query-time `bm25_select`, `num_ctx` silent-truncation guard, localized 1:1 RU/EN
-  prompts, and calibrated counters), ready for live local & asymmetric
-  (`GigaChat3.1 -> Qwen3.5-9B`) runs alongside open Russian benchmarks (`LIBRA Mini`,
-  `OneRuler-ru`) and extractive pruners (`XProvence`, `LLMLingua-2`).
-- **Stage D (Policy router & publication):**
-  implement and validate a lightweight, dependency-free **cache- and
-  fertility-aware compaction router** (`keep-cache` vs. `pre-cache prune/mask`
-  vs. `asymmetric compact`) targeting **ACL/EMNLP Findings (Evaluation /
-  Efficiency / Resources)** or **LREC** (with early community validation at
-  **Dialogue / AINL**).
+- **Stage A & B (Completed — Core safety, 2-layer scorer, 14-tokenizer audit &
+  Gate 0 v2, 1,080 live scenarios):**
+  explicit `TruncatedResponseError` (with `partial_text`), `Compactor.run()`
+  diagnostics, 4-class `calibrated_script_counter`, `language_matched=True`
+  (0/30 cross-lingual drift across `YandexGPT-5-Lite`, `GigaChat3.1`, and
+  `Qwen3.5-9B`), 2-layer evaluation passing all 7 scorer contrasts
+  (`benchmarks/dataset.py`), and deterministic `K*` economics
+  (`benchmarks/economics.py`).
+- **Phase 0 & Phase 1 + Phase 1.5 Freeze (Completed — 1,584 total live Dev rows
+  at `$0` API, 281 unit tests):**
+  24-session 4k–16k rolling Dev suite (`benchmarks/stage_c.py`), exact HF
+  tokenizer counters, KV-cache isolation, 2-pass execution with Pass-1 disk
+  checkpointing, telemetry-vs-prose deconfound (`216` rows), 3-step Stage D
+  causal ablation (`180` rows, revealing 3-way `Model × Schema` divergence under
+  `StrictGold EffComp`), Variant B JetBrains Hybrid (`108` rows, positive
+  `MeanNetIn` in `11/12` cells, `0%` prose drift, `Tool-Only = 0%` Complexity
+  Trap), versioned JSONL aggregator (`benchmarks/paper_tables.py`), and cloud
+  transport adapter (`benchmarks/cloud_adapter.py` for OpenAI, DeepSeek, and
+  GigaChat OAuth2).
+- **Phase 2–4 (Next — Held-out OOD eval, cloud frontier scale & publication):**
+  held-out `Stage C-eval` (`N = 60` via `--sessions-file`), `WildChat-1M`
+  (`N = 60`), cloud frontier scale (`GigaChat 4 / 3.5 Ultra`, `DeepSeek-V4-Pro`,
+  `GPT-4o-mini`), `RUMBA` 128k (`1` question per unique dialogue, `N = 60`),
+  live `DeepSeek-Flash` `K*` cache probe, and blind dual human validation
+  (`N = 120` + `RUMBA` judge calibration) targeting **CODI & CRAC 2027** (ACL 2027).
 
 ## Development
 
